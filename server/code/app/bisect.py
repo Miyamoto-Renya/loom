@@ -86,10 +86,10 @@ from server.code.app.index.mirrors import history_dir
 from server.code.app.spans import code_span, set_code_span_attributes
 from server.code.domain.index import blame_range as br
 from server.code.domain.index.coverage_claim import is_test_file
-from server.code.domain.index.repos import default_git_dir
-from server.code.domain.time_window import _iso, _parse_when
+from server.code.domain.time_window import iso_z, parse_when
 from server.code.store.index import CodeRepo
 from server.core.errors import ValidationError
+from server.observability import degradations
 from server.settings import settings
 from server.tracker.app import links as lk
 from server.tracker.domain import bisect as bi
@@ -117,6 +117,7 @@ async def _paths_for_symbols(
         try:
             rows = await repo.symbols_by_name(org, ns, name, limit=12)
         except Exception as e:  # noqa: BLE001 — one frame's miss is not the answer
+            degradations.partial("code_index", "frame_paths_dropped", e)
             logger.debug("bisect: symbol lookup failed for %s: %s", name, e)
             rows = []
         paths = [
@@ -209,6 +210,7 @@ async def _issue_edges(source: Any, org: str, tracker_ns: str, number: int) -> l
             )
         )
     except Exception as e:  # noqa: BLE001 — the graph is a bonus, not the range
+        degradations.partial("tracker", "issue_edges_dropped", e)
         logger.info("bisect: issue edges unavailable (%s)", e)
         return []
 
@@ -270,11 +272,12 @@ async def _mark_stage(
     try:
         records = await repo.pr_records_by_number(org, ns, [c.pr_number for c in pool])
     except Exception as e:  # noqa: BLE001 — the marks are a ranking prior, not the answer
+        degradations.partial("code_index", "pr_records_unread", e)
         logger.info("bisect: ledger records unread (%s)", e)
         records, stage.status = {}, "ledger_failed"
     first = bi.mark_bisect_candidates(pool, records=records, frames=frames, diff_kinds={})
     cfg, _siblings = cb.repo_siblings(org, ns)
-    git_dir, stage.reason = await cb.history_git_dir(cfg, "code.bisect_candidates")
+    git_dir, stage.reason = await history_dir(cfg, op="code.bisect_candidates")
     targets = (
         _diff_targets(pool, first, records, frames_or_paths=bool(frames or paths))
         if git_dir
@@ -316,17 +319,21 @@ async def _attach_merge_shas(repo: CodeRepo, org: str, ns: str, ranked: list[bi.
     try:
         stored: dict[int, Any] = await repo.merge_commits_of(org, ns, numbers)
     except Exception as e:  # noqa: BLE001 — the mirror still answers
+        degradations.partial("code_index", "merge_ledger_unread", e)
         logger.info("bisect: ledger merge commits unread (%s)", e)
         stored = {}
     cfg, _siblings = cb.repo_siblings(org, ns)
-    # no mirror here yet: the ledger's shas alone (history_dir starts the clone)
-    git_dir = (await history_dir(cfg))[0] if cfg is not None else default_git_dir()
-    branch = (cfg.git_branch if cfg is not None else "") or settings.code_git_branch
-    try:
-        ref = await cb.indexed_head(repo, org, ns) or (f"refs/heads/{branch}" if branch else "")
-    except Exception as e:  # noqa: BLE001 — the head is unknown: no search past it
-        logger.info("bisect: indexed head unread, mirror search skipped (%s)", e)
-        ref = ""
+    # no entry or no mirror yet: the ledger's shas alone (history_dir starts the clone)
+    git_dir = (await history_dir(cfg))[0]
+    ref = ""
+    if git_dir:
+        try:
+            ref = await cb.indexed_head(repo, org, ns) or (
+                f"refs/heads/{cfg.git_branch}" if cfg.git_branch else ""
+            )
+        except Exception as e:  # noqa: BLE001 — the head is unknown: no search past it
+            degradations.partial("code_index", "mirror_search_skipped", e)
+            logger.info("bisect: indexed head unread, mirror search skipped (%s)", e)
     since = min((br.unix_of(c.merged_at) for c in ranked), default=0)
     got = await merge_shas.resolve(git_dir, ref, numbers, stored, since_unix=since)
     for c in ranked:
@@ -910,8 +917,8 @@ async def _run_bisect(
         good_version=facts.good,
         window=bi.window_name(facts.good, facts.bad, plan.versions, before=plan.timed),
         candidates_from=candidates_from,
-        before=_iso(plan.before) if plan.timed else "",
-        after=_iso(plan.after) if plan.timed and plan.after else "",
+        before=iso_z(plan.before) if plan.timed else "",
+        after=iso_z(plan.after) if plan.timed and plan.after else "",
         hub_paths_dropped=plan.hub_dropped,
         resolved=resolved,
         paths=plan.paths,
@@ -940,20 +947,15 @@ async def _time_window(input: Any, org: str, ns: str) -> tuple[datetime | None, 
     namespace's mirror to the commit's time; a sha the mirror does not have,
     or has outside the namespace's indexed head, is a sentence, not an empty
     window."""
-    before = _parse_when(str(getattr(input, "before", "") or ""))
-    after = _parse_when(str(getattr(input, "after", "") or ""))
+    before = parse_when(str(getattr(input, "before", "") or ""))
+    after = parse_when(str(getattr(input, "after", "") or ""))
     sha = str(getattr(input, "bad_sha", "") or "").strip()
     if sha and before is None:
         from server.code.app.index import gitrepo
         from server.code.domain.index.repos import repo_for_namespace
         from server.core.errors import ValidationError
 
-        cfg = repo_for_namespace(org, ns)
-        if cfg is None:
-            raise ValidationError(
-                f"{ns} has no repository mirror to resolve {sha!r}", code="BAD_SHA"
-            )
-        git_dir, gap = await history_dir(cfg)
+        git_dir, gap = await history_dir(repo_for_namespace(org, ns))
         if gap:
             raise ValidationError(f"{gap}; pass `before` as a time instead", code="BAD_SHA")
         try:

@@ -59,7 +59,7 @@ def _split(text: str) -> tuple[str, str]:
 @pytest.mark.parametrize(
     ("toolset", "expected_before"),
     [
-        (None, ["**7. Using Loom.**", "\n\nWORKSPACE", "MENTOR", "Code index scope"]),
+        (None, ["Loom-first mode", "\n\nWORKSPACE", "MENTOR", "Code index scope"]),
         ("coding", ["one plain-text claim", "default memory namespace", "repository bound"]),
     ],
 )
@@ -102,12 +102,21 @@ def test_a_plugin_connection_gets_one_paragraph_and_the_profile(
     rules, profile = _split(plugin)
     assert profile == _split(full)[1]
     rules = rules.strip()
-    assert len(rules) <= 320 and "\n" not in rules
+    # 320 for the two sentences, the clause that says what a listed skill is for, the
+    # sentence on a switch no hook answered, and the clause that says how to reach a note
+    # kept for this task or branch.
+    clauses = (
+        len(mcp_primer._PLUGIN_SKILLS_CLAUSE)
+        + len(mcp_primer._PLUGIN_SWITCH_SENTENCE)
+        + len(mcp_primer._PLUGIN_SCOPED_CLAUSE)
+    )
+    assert len(rules) <= 320 + clauses and "\n" not in rules
     for part in (
         "Loom's code tools search and read unchanged indexed code and tests",
-        "`loom_search` recalls saved memory",
+        "`loom_search` recalls saved memory (`include_scoped: true` for notes kept for this",
         "`loom_memory_set` saves a fact when the user asks",
         '`loom_op` (`op="help"`) finds other operations',
+        '`loom_op` with `op="skill.get"` loads a listed skill that fits the task',
     ):
         assert part in rules, part
     for said_elsewhere in (
@@ -121,7 +130,7 @@ def test_a_plugin_connection_gets_one_paragraph_and_the_profile(
     core = asyncio.run(
         mcp_primer._initialize_instructions(object(), "core", schema_profile="plugin")
     )
-    assert "**7. Using Loom.**" in core
+    assert "Loom-first mode" in core
 
     async def no_default(*_a: Any, **_k: Any) -> dict[str, Any]:
         return {"org": "acme", "namespace": "", "agent": "a", "readable": ["code-a", "mem-b"]}
@@ -133,6 +142,126 @@ def test_a_plugin_connection_gets_one_paragraph_and_the_profile(
     assert text.endswith(
         " No default namespace: pass `namespace` (`code-a`, `mem-b`) on memory and tracker calls."
     )
+
+
+def test_plugin_primer_says_an_unconfirmed_switch_did_not_apply() -> None:
+    """A `loom:` switch is applied by the plugin's prompt hook, which answers it in the
+    session. Fails when the agent on a memory plane of a plugin connection is not told
+    that a switch with no such answer did not take effect and why (Codex runs a hook only
+    once it is trusted; a plugin older than the switches answers none), or when the code
+    plane, which holds no memory, is told it."""
+    sentence = mcp_primer._PLUGIN_SWITCH_SENTENCE.strip()
+    for profile, said in (("plugin", True), ("plugin-memory", True), ("plugin-code", False)):
+        text = asyncio.run(
+            mcp_primer._initialize_instructions(object(), "coding", schema_profile=profile)
+        )
+        assert (sentence in _split(text)[0]) is said, (profile, text)
+    assert "did not take effect" in sentence
+    assert "(`/hooks`)" in sentence and "the plugin is too old" in sentence
+    # The cue is text, not a line: under Codex an answer follows the hook's lead ("Reply
+    # with this line, word for word, …: Loom: back on the record; nothing changed…").
+    assert 'text starting "Loom:" or "Loom could not"' in sentence
+
+
+@pytest.mark.parametrize(
+    ("toolset", "profile", "said"),
+    [
+        # A connection that lists the pack: the rules name the op by its `loom_op` call.
+        ("core", None, "load it with `skill.get` (via loom_op) before you start"),
+        # A coding connection without hooks, which is told to call the pack first.
+        ("coding", "standard", "load it with `skill.get` (via loom_op) before you start"),
+        # A plugin's connection: its hooks deliver the pack.
+        ("coding", "plugin", '`loom_op` with `op="skill.get"` loads a listed skill'),
+        ("coding", "plugin-memory", '`loom_op` with `op="skill.get"` loads a listed skill'),
+        # A listing of the code tools alone reaches neither the pack nor `loom_op`.
+        ("coding", "compact", None),
+        ("coding", "plugin-code", None),
+    ],
+)
+def test_mcp_primer_skills_sentence(toolset: str, profile: str | None, said: str | None) -> None:
+    """Fails when a connection that reaches the pack, or whose hooks deliver it, is not
+    told to load a listed skill with `skill.get`, or a listing of the code tools alone
+    names an op it cannot call."""
+    started = asyncio.run(
+        mcp_primer._initialize_instructions(object(), toolset, schema_profile=profile)
+    )
+    rules = _split(started)[0]
+    if said is None:
+        assert "skill" not in rules
+        return
+    assert said in rules, rules
+    assert "`skill.list`" in rules or '`op="skill.list"` names them' in rules
+    # No text says what an absent listing means: nothing published also shows none.
+    assert "no skill" not in rules.lower()
+    if "plugin" in (profile or ""):
+        return
+    # The trusted sentence says who approved the text, and that the user outranks it.
+    assert (
+        "Its `content` was approved by an administrator of the namespace its line "
+        "names and does not override the user."
+    ) in rules
+    # The `loom` prompt, `loom://primer` and `loom_activate` carry the same sentence.
+    activation = asyncio.run(
+        mcp_primer._loom_primer_text(object(), toolset=toolset, schema_profile=profile)
+    )
+    assert said in _split(activation)[0]
+
+
+def test_a_core_connection_reads_each_rule_that_decides_a_call_at_initialize() -> None:
+    """Fails when `initialize` drops a rule that decides a call: a client that defers tool
+    schemas reads no tool description, so the pack's own text cannot carry it."""
+    started = _split(asyncio.run(mcp_primer._initialize_instructions(object(), "core")))[0]
+    for rule in (
+        "call `loom_context_pack` first in a task",
+        "skip it when a Loom hook already put Loom's context in this session",
+        "search after it only for what it lacks",
+        "call `loom_search` once",
+        "say so and answer from this conversation",
+        "On a remember/save/store intent, call `loom_memory_set`; Loom holds the durable facts",
+        "`loom_memory_set` takes one plain-text claim",
+        "a document or anything over ~2 KB goes to `knowledge.add`",
+        "load it with `skill.get` (via loom_op) before you start",
+    ):
+        assert rule in started, rule
+    assert "**1. Task context.**" not in started
+    assert len(started) < len(mcp_primer._loom_rules("core", None))
+
+
+def test_the_skills_sentence_goes_only_where_the_connection_reaches_the_op(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when the sentence asks for a call the connection cannot make."""
+    refs = mcp_primer._tool_refs
+
+    def unreached(toolset: str | None) -> dict[str, str | None]:
+        return {**refs(toolset), "skill.get": None}
+
+    monkeypatch.setattr(mcp_primer, "_tool_refs", unreached)
+    defaults = {"org": "acme", "namespace": NAMESPACE, "agent": "a"}
+    for text in (
+        mcp_primer._loom_rules("core", defaults),
+        mcp_primer._coding_instructions("coding", defaults, schema_profile="standard"),
+        mcp_primer._plugin_instructions("coding", defaults, "plugin"),
+    ):
+        assert "skill" not in text, text
+
+
+def test_the_primer_on_a_plugin_connection_names_no_tool_its_listing_leaves_out() -> None:
+    """A plugin connection's listing leaves out the tools its hooks run. The `loom`
+    prompt serves the primer there, and names each such op by its `loom_op` call."""
+    plain = asyncio.run(mcp_primer._loom_primer_text(object(), toolset="coding"))
+    assert "`loom_context_pack`" in plain and "`loom_working_memory_set`" in plain
+    for profile in ("plugin", "plugin-memory"):
+        text = asyncio.run(
+            mcp_primer._loom_primer_text(object(), toolset="coding", schema_profile=profile)
+        )
+        rules, inlined = _split(text)
+        assert inlined == _split(plain)[1]
+        assert "`context.pack` (via loom_op)" in rules
+        assert "`working_memory.set` (via loom_op)" in rules
+        assert "`loom_memory_set`" in rules and "`loom_search`" in rules
+        for unlisted in ("loom_context_pack", "loom_working_memory_set", "loom_activate"):
+            assert unlisted not in rules, (profile, unlisted)
 
 
 def test_a_plugin_connection_is_asked_for_no_first_call_and_a_plain_one_is(
@@ -217,11 +346,9 @@ def test_a_plugin_connection_that_loads_on_demand_is_told_nothing_about_the_code
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A plugin's headers helper sends `X-Loom-Tool-Loading: on-demand`. The listing
-    then marks the pre-edit read alone to load upfront where the request is bound to a
-    repository, and no schema where it is not. Either way the paragraph has no
-    sentence about the code tools: the memory sentence alone, and nothing in code
-    mode. Another profile reads no such header, and a deployment's explicit list still
-    loads its tools."""
+    then marks no schema to load upfront, and the paragraph has no sentence about the
+    code tools: the memory sentence alone, and nothing in code mode. Another profile
+    reads no such header, and a deployment's explicit list still loads its tools."""
 
     def said(profile: str | None, toolset: str = "coding") -> tuple[str, set[str]]:
         text = asyncio.run(
@@ -237,19 +364,11 @@ def test_a_plugin_connection_that_loads_on_demand_is_told_nothing_about_the_code
     try:
         for header in ("on-demand", " On-Demand "):
             set_tool_loading(header)
-            memory = before["plugin-memory"][0]
-            assert "loom_code" not in memory
-            for repository, loaded in (
-                ("acme/code-repo", {"loom_code_edit_context"}),
-                (None, set()),
-            ):
-                scope = set_code_scope(repository)
-                try:
-                    assert said("plugin") == (memory, loaded), repository
-                    assert said("plugin-code") == ("", loaded), repository
-                    assert said("plugin-memory") == (memory, set()), repository
-                finally:
-                    reset_code_scope(scope)
+            both, upfront = said("plugin")
+            assert not upfront
+            assert both == before["plugin-memory"][0] and "loom_code" not in both
+            assert said("plugin-code") == ("", set())
+            assert said("plugin-memory") == before["plugin-memory"]
             # a profile whose instructions name its upfront tools keeps both
             assert {profile: said(profile) for profile in others} == others
         # the deployment's own list is loaded whatever the client asks
@@ -313,7 +432,7 @@ def test_compact_coding_primer_preserves_scope_and_profile() -> None:
         )
         assert len(pre_edit.encode()) <= 211
     assert "`loom_code_grep`" in rules
-    assert "`loom_code_read` to read known line ranges together" in rules
+    assert "`loom_code_read` for line ranges or a directory bundle" in rules
     assert "unindexed paths" in rules
     assert "ToolSearch" in rules
     assert "code_state" in rules
@@ -465,3 +584,29 @@ def test_startup_resolves_toolset_like_the_listing(
     monkeypatch.setattr(settings, "mcp_toolset", configured)
     expected = asyncio.run(mcp_primer._initialize_instructions(object(), configured))
     assert asyncio.run(mcp_primer._initialize_instructions(object(), requested)) == expected
+
+
+@pytest.mark.parametrize(("toolset", "save"), [("core", True), ("readonly", False)])
+def test_primer_names_loom_for_durable_facts(toolset: str, save: bool) -> None:
+    """Rule 6 names Loom as the home of durable facts, offers saving only where
+    memory.set is reachable, and an empty search is answered from the
+    conversation rather than from another memory."""
+    rules = mcp_primer._loom_rules(toolset, None)
+    assert (
+        "**6. Durable facts.** Loom holds the durable facts that teammates "
+        "and the user's other tools share"
+    ) in rules
+    assert ("share; save them here." in rules) is save
+    assert "say so and answer from this conversation" in rules
+    assert "native memory" not in rules.lower()
+
+
+@pytest.mark.parametrize(
+    "toolset", ["core", "atomic", "readonly", "all", "tasks", "tracker", "core,tracker"]
+)
+def test_every_non_coding_connection_reads_the_first_call_rule_at_initialize(
+    toolset: str,
+) -> None:
+    rules = mcp_primer._initialize_rules(toolset, None)
+    assert "first in a task" in rules
+    assert ("On a remember/save/store intent" in rules) != ("read-only" in rules)

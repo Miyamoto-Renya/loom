@@ -26,6 +26,7 @@ from server.code.app.spans import code_span, span_attrs
 from server.code.domain.units import CodeUnit, unit_from_chunk
 from server.code.store.index import CodeRepo
 from server.memory.domain.rerank_names import BUILTIN_PICK
+from server.observability import degradations
 from server.settings import settings
 
 logger = logging.getLogger(__name__)
@@ -39,6 +40,7 @@ async def _rank_units(
     fused: list[tuple[dict[str, Any], float]],
     *,
     query: str,
+    rerank_query: str,
     top_k: int,
     min_fan_in: int,
     sort_by: str,
@@ -50,7 +52,9 @@ async def _rank_units(
     """Turn the fused rows into units and apply the relevance priors in
     order: provenance, fan-in, fusion signals, kind prior, outcome boost, the personal
     tie-break, rerank, and last the named definitions' place (before the rerank when it
-    is the listwise pick). Their explanation parts land on `st`."""
+    is the listwise pick). The priors read `query`, the text the legs searched with; a
+    reranker reads `rerank_query`, the query as sent, pasted code included. Their
+    explanation parts land on `st`."""
     work, constrained, shape = st.work, st.constrained, st.shape
     lexical_rows, vector_rows, history_rows = st.lexical_rows, st.vector_rows, st.history_rows
     card_rows, concept_rows, hyde_rows = st.card_rows, st.concept_rows, st.hyde_rows
@@ -131,6 +135,7 @@ async def _rank_units(
         if signals:
             ranked = _apply_outcome_boost(ranked, signals)
     except Exception as e:  # noqa: BLE001 — ranking signal is best-effort
+        degradations.partial("code_index", "outcome_boost_dropped", e)
         logger.debug("outcome boost skipped: %s", e)
 
     # ---- personalization tie-break: before the rerank, whose order says nothing
@@ -145,7 +150,7 @@ async def _rank_units(
     # operator endpoint). Fail-open: any error keeps the fused order. Under a
     # request budget it is skipped or cut at what is left (rerank.py). The named
     # definitions take their place with it.
-    ranked = await _rerank_and_place(rerank_plan, query, ranked, held, st)
+    ranked = await _rerank_and_place(rerank_plan, rerank_query, ranked, held, st)
 
     st.fan_in_explain, st.fusion_signals = fan_in_explain, fusion_signals
     st.kind_explain, st.tiebreak_applied = kind_explain, tiebreak_applied
@@ -169,4 +174,5 @@ async def _rerank_and_place(
     if pick:
         ranked = _place_definitions(ranked, held, st.definition_rows)
     ranked, st.reranked = await _rerank_stage(plan, query, ranked, st.work, st.result)
+    st.picker = plan[3]
     return ranked if pick else _place_definitions(ranked, held, st.definition_rows)

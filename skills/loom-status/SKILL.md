@@ -3,12 +3,12 @@ name: loom-status
 description: "Use when Loom seems quiet or wrong: a Loom tool answers unauthenticated or finds nothing the user says was saved, or the user asks if Loom, its token or this skill is current. Names one cause."
 license: Apache-2.0
 metadata:
-  version: "1.3.0"
+  version: "1.4.1"
 ---
 
 # loom-status — why is Loom quiet?
 
-Loom version of this copy: 1.3.0
+Loom version of this copy: 1.4.1
 
 When a call this file names is refused as unknown or answers `ignored_args`,
 or the user asks whether this skill is current, read the server's `version`
@@ -40,10 +40,18 @@ on the machine unless the user agrees to the one fix it names.
    this file states a version older than the server's, say so.
 4. **The memory.** `memory.get` on its key, or one `loom_search`. `abstain`
    means nothing was saved under those words in the namespaces searched.
+5. **Code answers.** Where the user has the `loom` CLI, running
+   `loom doctor --client` in the checkout says whether the client's reads
+   and searches there are answered from Loom's code index or run locally.
+   For `unknown` or `capped`, give the fix the line names (most often push
+   or pull).
 
 ## Report
 
 One cause — the first failing step — and one next action, from the
 step that failed. Do not guess at causes no check reported. If
 everything passes, ask what the user expected to find: the memory may never
-have been written.
+have been written. Or `memory.get` shows it reads `stage=undecided`: an idea
+nobody decided, left out of session start. The user decides it by pinning it. With memories
+waiting (`capture review`), it may wait for the user's keep: say "review
+Loom memories".

@@ -136,6 +136,35 @@ async def test_deleted_content_cannot_return_through_another_intake(
 
 
 @pytest.mark.asyncio
+async def test_a_long_deleted_value_is_refused_inside_later_text(
+    control_plane_url: str, mint_test_token
+) -> None:
+    """A deleted value of more than eight tokens is found through its anchor."""
+    org = unique_org("refusal-long")
+    token = mint_test_token(org=org, namespaces=["facts"], roles=["writer"])
+    identity = {"org": org, "namespace": "facts", "agent": "writer", "user_id": "subject"}
+    value = f"The east orchard gate is locked every night at nine by {uuid.uuid4().hex}"
+    async with httpx.AsyncClient(
+        base_url=control_plane_url, headers={"Authorization": f"Bearer {token}"}, timeout=120
+    ) as client:
+
+        async def call(op: str, **fields):
+            return await client.post(f"/v1/{op}", json={**identity, **fields})
+
+        wrote = await call("memory.set", memory_key="source", value=value)
+        assert wrote.status_code == 200, wrote.text
+        deleted = await call("memory.delete", memory_key="source")
+        assert deleted.status_code == 200 and deleted.json()["tombstoned"], deleted.text
+        refused = await call("memory.set", memory_key="returned", value=f"Note: {value.upper()}.")
+        assert refused.status_code == 422, refused.text
+        assert refused.json()["detail"]["reason"] == "forgotten"
+        # The first eight tokens match the anchor; the rest of the passage does not follow.
+        anchor_only = " ".join(value.split()[:8]) + " on Sundays only"
+        kept = await call("memory.set", memory_key="kept", value=anchor_only)
+        assert kept.status_code == 200, kept.text
+
+
+@pytest.mark.asyncio
 async def test_structured_deleted_values_are_refused_canonically(
     control_plane_url: str, mint_test_token
 ) -> None:
@@ -213,5 +242,13 @@ async def test_delayed_shared_retirement_cannot_recreate_erased_content(
                 {**original, "version": next_version(), "tombstoned_at": naive_utc_now()}, ch=ch
             )
             assert await shared.fetch_shared(org, namespace, "source", strong=True, ch=ch) is None
+            # The view copied the old writer's row into the history of shared copies:
+            # the retirement removes it there too, so no read of the past serves it.
+            held = await ch.query_all(
+                "SELECT count() AS n FROM loom.shared_versions WHERE org = {org:String}"
+                " AND namespace = {namespace:String} AND memory_key = 'source'",
+                {"org": org, "namespace": namespace},
+            )
+            assert int(held[0]["n"]) == 0
         finally:
             await ch.disconnect()

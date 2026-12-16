@@ -1,7 +1,8 @@
 """The router's directory against a real Postgres (server/router/directory.py,
 schemas/router_migrations/): its migrations, one org placed once by two cells asking at
 the same moment, the quota held under concurrency, placements no statement can change,
-readiness on the columns the build reads, and the operator's changes with their audit.
+readiness on the columns the build reads, a cell's capacity and placement reads, and the
+operator's changes with their audit.
 Needs LOOM_ROUTER_PG_DSN: a database of its own, never a cell's."""
 
 from __future__ import annotations
@@ -12,6 +13,7 @@ import hashlib
 import json
 import os
 import uuid
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import ANY
 from urllib.parse import urlsplit, urlunsplit
@@ -136,12 +138,13 @@ async def test_the_directory_places_once_and_holds_the_quota(dsn: str) -> None:
                 directory.place(org, a, _never, actor="operator"),
                 directory.place(org, b, _never, actor="operator"),
             )
-            # Both placements wait on the org's lock before it is released.
+            # Both placements wait before it is released: the first on the org's lock, the
+            # second on the name lock the first holds.
             for _ in range(100):
                 waiting = await conn.fetchval(
                     "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' "
-                    "AND classid::bigint = $1 AND NOT granted",
-                    directory._PLACE_LOCK,
+                    "AND classid::bigint = ANY($1::bigint[]) AND NOT granted",
+                    [directory._PLACE_LOCK, directory._NAME_LOCK],
                 )
                 if waiting == 2:
                     break
@@ -208,17 +211,80 @@ async def test_the_directory_places_once_and_holds_the_quota(dsn: str) -> None:
                 hashlib.sha256(a.encode()).hexdigest(),
                 f"dep-dup-{a}",
             )
-        # A placement is written once: no update, delete or truncate.
+        # A placement is written once: no update, delete or truncate. A plain truncate is
+        # refused first by the org directory's foreign key, a cascading one by the trigger.
         for sql, args in (
             ("UPDATE loom_router.placements SET cell = cell WHERE org = $1", (org,)),
             ("DELETE FROM loom_router.placements WHERE org = $1", (org,)),
-            ("TRUNCATE loom_router.placements", ()),
+            ("TRUNCATE loom_router.placements CASCADE", ()),
         ):
             with pytest.raises(asyncpg.RaiseError):
                 await conn.execute(sql, *args)
+        with pytest.raises(asyncpg.FeatureNotSupportedError, match="foreign key"):
+            await conn.execute("TRUNCATE loom_router.placements")
     finally:
         await conn.close()
         await directory.close()
+
+
+@pytest.mark.asyncio
+async def test_a_cells_capacity_read_returns_its_limits_and_the_statement_time(
+    dsn: str,
+) -> None:
+    import asyncpg
+
+    await directory.migrate()
+    name = f"it-{uuid.uuid4().hex[:8]}"
+    conn = await asyncpg.connect(dsn)
+    try:
+        await _cell(conn, name, limit=5)
+    finally:
+        await conn.close()
+    before = datetime.now(UTC)
+    found = await directory.capacity(name)
+    assert found is not None
+    assert (found.cell, found.deployment_id, found.placed, found.placements_max) == (
+        name,
+        f"dep-{name}",
+        0,
+        5,
+    )
+    assert found.closed is False and found.credential_next_sha256 is None
+    assert found.holds(hashlib.sha256(name.encode()).hexdigest())
+    assert found.observed_at.tzinfo is not None and found.observed_at >= before - timedelta(
+        seconds=5
+    )
+    assert await directory.capacity(f"it-{uuid.uuid4().hex[:8]}") is None
+
+
+@pytest.mark.asyncio
+async def test_a_cells_placement_read_names_the_orgs_cell_and_places_nothing(dsn: str) -> None:
+    import asyncpg
+
+    await directory.migrate()
+    here, there = (f"it-{uuid.uuid4().hex[:8]}" for _ in range(2))
+    placed, unplaced = (f"org-{uuid.uuid4().hex[:8]}" for _ in range(2))
+    conn = await asyncpg.connect(dsn)
+    try:
+        await _cell(conn, here)
+        await _cell(conn, there)
+        await directory.place(placed, there, _never, actor="operator")
+        credential = hashlib.sha256(here.encode()).hexdigest()
+        assert await directory.placement_read(here, placed) == directory.PlacementRead(
+            credential, None, there
+        )
+        assert await directory.placement_read(here, unplaced) == directory.PlacementRead(
+            credential, None, None
+        )
+        assert await directory.placement_read(f"it-{uuid.uuid4().hex[:8]}", placed) is None
+        assert (
+            await conn.fetchval(
+                "SELECT count(*) FROM loom_router.placements WHERE org = $1", unplaced
+            )
+            == 0
+        )
+    finally:
+        await conn.close()
 
 
 @pytest.mark.asyncio
@@ -358,6 +424,34 @@ async def test_operator_changes_write_the_row_and_its_audit(dsn: str) -> None:
             ("credential", {"cell": winner, "step": "next", "sha256": raced}),
             ("credential", {"cell": winner, "step": "revert"}),
         ]
+    finally:
+        await conn.close()
+        await directory.close()
+
+
+@pytest.mark.asyncio
+async def test_prepare_refuses_a_cell_host_under_the_org_host_suffix(
+    own_dsn: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Before the probe and under the lock: no cells, hosts or audit row is written."""
+    import asyncpg
+
+    await directory.migrate()
+    name = f"oh-{uuid.uuid4().hex[:8]}"
+    monkeypatch.setattr(settings, "org_host_suffix", "example.test")
+    refusal = f"LOOM_ORG_HOST_SUFFIX covers {name}.example.test"
+    assert await directory.refusal_before_probe(_first(name)) == refusal
+    with pytest.raises(directory.OperatorRefused, match=refusal):
+        await directory.register(_first(name))
+    conn = await asyncpg.connect(own_dsn)
+    try:
+        written = await conn.fetchval(
+            "SELECT (SELECT count(*) FROM loom_router.cells WHERE cell = $1) + "
+            "(SELECT count(*) FROM loom_router.hosts WHERE cell = $1) + "
+            "(SELECT count(*) FROM loom_router.audit WHERE detail->>'cell' = $1)",
+            name,
+        )
+        assert written == 0
     finally:
         await conn.close()
         await directory.close()
@@ -780,7 +874,7 @@ async def _attaching_first(own_dsn: str) -> tuple[str, str]:
     return name, dep
 
 
-async def _waits_on_the_row_lock(conn: Any, sql_part: str) -> None:
+async def _waits_on_a_lock(conn: Any, sql_part: str) -> None:
     """Until a router connection whose statement holds `sql_part` waits on a lock, for at
     most ten seconds."""
     for _ in range(200):
@@ -809,21 +903,21 @@ async def _placements_of(conn: Any, name: str) -> tuple[int, list[tuple[str, str
 async def test_a_batch_racing_a_live_placement_of_the_same_org_skips_it(
     own_dsn: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A live placement holds the cell's row lock from its insert to its commit: a batch
-    naming the same org waits on that lock, then its insert skips the org, so it is placed,
-    counted and audited once."""
+    """A live placement holds the org's name lock from its first statement to its commit: a
+    batch naming the same org waits on that lock, then its insert skips the org, so it is
+    placed, counted and audited once."""
     import asyncpg
 
     name, dep = await _attaching_first(own_dsn)
     inserted, release = asyncio.Event(), asyncio.Event()
-    real = directory._place_one
+    real = directory.place_one
 
     async def _held(*a: Any) -> None:
         await real(*a)
         inserted.set()
         await release.wait()  # its transaction stays open, holding the row lock
 
-    monkeypatch.setattr(directory, "_place_one", _held)
+    monkeypatch.setattr(directory, "place_one", _held)
     conn = await asyncpg.connect(own_dsn)
     try:
         async with asyncio.timeout(30):
@@ -834,7 +928,7 @@ async def test_a_batch_racing_a_live_placement_of_the_same_org_skips_it(
             batch = asyncio.ensure_future(
                 directory.attach_place(name, dep, ["acme", "beta"], expected=await _observed(name))
             )
-            await _waits_on_the_row_lock(conn, "FOR UPDATE")
+            await _waits_on_a_lock(conn, "pg_advisory_xact_lock(lock, key)")
             release.set()
             assert await live == (name, dep)
             assert await batch == (1, 2)  # beta alone is new
@@ -851,23 +945,23 @@ async def test_a_batch_racing_a_live_placement_of_the_same_org_skips_it(
 async def test_a_live_placement_racing_a_batch_of_the_same_org_answers_it_placed(
     own_dsn: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A batch holds the cell's row lock, not the org's: a live placement that read no
-    winner waits on the row lock, reads the batch's placement once it holds it, and answers
-    it as placed, with no quota judged and nothing counted twice."""
+    """A batch holds its orgs' name locks to its commit: a live placement of one waits on
+    its name lock, reads the batch's placement once it holds it, and answers it as placed,
+    with no quota judged and nothing counted twice."""
     import asyncpg
 
     name, dep = await _attaching_first(own_dsn)
     written, release = asyncio.Event(), asyncio.Event()
     real = directory._attach_change
 
-    async def _held(cell_name: str, expected: directory.Control, change) -> Any:
+    async def _held(cell_name: str, expected: directory.Control, change, **kw: Any) -> Any:
         async def hold(conn, found):
             result = await change(conn, found)
             written.set()
             await release.wait()  # the batch's writes are done, its commit held
             return result
 
-        return await real(cell_name, expected, hold)
+        return await real(cell_name, expected, hold, **kw)
 
     monkeypatch.setattr(directory, "_attach_change", _held)
     conn = await asyncpg.connect(own_dsn)
@@ -882,7 +976,7 @@ async def test_a_live_placement_racing_a_batch_of_the_same_org_answers_it_placed
             live = asyncio.ensure_future(
                 directory.place("acme", name, lambda _row: "", actor=f"cell:{name}")
             )
-            await _waits_on_the_row_lock(conn, "FOR UPDATE")
+            await _waits_on_a_lock(conn, "pg_advisory_xact_lock")
             release.set()
             assert await batch == (1, 1)
             assert await live == (name, dep)
@@ -1143,13 +1237,13 @@ async def test_later_registration_reads_bounded_reservations_and_records_its_key
         assert not await conn.fetchval(
             "SELECT count(*) FROM loom_router.placements WHERE org = $1", f"org-{coded}"
         )
-        # Until it serves, a target naming other orgs refuses at config time, so a finish
-        # is never refused after the cell's own Postgres moved.
+        # A target naming other orgs refuses at config time, so a finish is never
+        # refused after the cell's own Postgres moved.
         narrowed = f"cn-{uuid.uuid4().hex[:8]}"
         both = _fp(narrowed, configured_orgs=[f"{narrowed}-a", f"{narrowed}-b"])
         assert (await directory.register(_later(narrowed, current_fp=both)))[1]
         for orgs in (["a"], ["a", "b", "c"]):
-            with pytest.raises(directory.OperatorRefused, match="must be serving"):
+            with pytest.raises(directory.OperatorRefused, match="fixed at registration"):
                 await directory.update_configuration(
                     narrowed,
                     _fp(narrowed, configured_orgs=[f"{narrowed}-{org}" for org in orgs]),
@@ -1183,28 +1277,36 @@ async def test_later_registration_reads_bounded_reservations_and_records_its_key
 
 
 @pytest.mark.asyncio
-async def test_later_registration_refuses_a_configured_org_placed_in_another_cell(
+async def test_later_registration_refuses_an_org_placed_in_another_cell(
     own_dsn: str,
 ) -> None:
-    """`loom cell update` refuses a configured org placed in another cell, so a pair that
-    names one is refused before the probe and under the lock, and no row is written."""
+    """Attach refuses a configured org placed in another cell, and another spelling of
+    one, so a pair that names one is refused before the probe and under the lock, and no
+    row is written."""
     import asyncpg
 
     first, dep = await _attaching_first(own_dsn)
-    await directory.attach_place(first, dep, ["held"], expected=await _observed(first))
+    await directory.attach_place(first, dep, ["Mixed", "held"], expected=await _observed(first))
     later = f"lt-{uuid.uuid4().hex[:8]}"
     conn = await asyncpg.connect(own_dsn)
     try:
         await conn.execute("UPDATE loom_router.cells SET state = 'serving' WHERE cell = $1", first)
         cells = "SELECT * FROM loom_router.cells ORDER BY cell"
         before = [dict(row) for row in await conn.fetch(cells)]
-        reg = _later(later, current_fp=_fp(later, configured_orgs=["free", "held"]))
-        why = f"org 'held' is placed in cell {first!r}"
-        assert await directory.refusal_before_probe(reg) == why
-        with pytest.raises(directory.OperatorRefused) as refused:
-            await directory.register(reg)
-        assert refused.value.reason == why
-        assert [dict(row) for row in await conn.fetch(cells)] == before
+        placed_why = f"org 'held' is placed in cell {first!r}"
+        for over, why in (
+            ({"configured_orgs": ["free", "held"]}, placed_why),
+            (
+                {"configured_orgs": ["mixed"]},
+                "configured org 'mixed' is another spelling of org 'Mixed'",
+            ),
+        ):
+            reg = _later(later, current_fp=_fp(later, **over))
+            assert await directory.refusal_before_probe(reg) == why
+            with pytest.raises(directory.OperatorRefused) as refused:
+                await directory.register(reg)
+            assert refused.value.reason == why
+            assert [dict(row) for row in await conn.fetch(cells)] == before
         # The same pair without the placed org registers.
         row, written = await directory.register(
             _later(later, current_fp=_fp(later, configured_orgs=["free"]))

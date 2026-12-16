@@ -120,8 +120,9 @@ The `Embedder` protocol is `model_name`, `dim`, `async embed(text)` and
   moment, run one. Its entries are keyed by the model's alias and pinned revision. With
   `LOOM_EMBEDDING_CACHE_SHARED` on, a first-seen query costs it one read of
   `loom.embedding_cache` before the inference and one insert after it.
-- **Batches.** OpenAI and Gemini take up to 100 inputs per request; `memory.set` embeds
-  value and key in one request.
+- **Batches.** An OpenAI request carries up to 2,000 inputs and 300,000 tokens, counted
+  with tiktoken or, without it, as UTF-8 bytes, which no token count exceeds; a Gemini
+  request carries up to 100 inputs. `memory.set` embeds value and key in one request.
 - **Second vector legs.** `prefix:<dim>:<model>` (a Matryoshka prefix,
   `server/embedding/prefix.py`) and `ctx[<variant>]:<model>` (the served model over
   rewritten text, `server/embedding/alias.py`) are built only when listed in
@@ -132,13 +133,13 @@ The `Embedder` protocol is `model_name`, `dim`, `async embed(text)` and
 
 OpenAI and Gemini share `server/embedding/_provider.py`:
 
-| Concern      | Behaviour                                                                                                                                                                                                                                                                   |
-| ------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Retry        | Transport errors and 408, 409, 425, 429, 500, 502, 503, 504; `LOOM_EMBEDDING_RETRY_ATTEMPTS` (3) attempts, exponential backoff (0.5 s base, `LOOM_EMBEDDING_RETRY_MAX_WAIT_S` cap, 10 s).                                                                                   |
-| Input guard  | Inputs are token-counted first (8191 tokens for OpenAI, 2048 for Gemini); an oversize input raises instead of being truncated.                                                                                                                                              |
-| Output guard | An empty vector, a width mismatch or a non-finite value raises `MalformedEmbedding`.                                                                                                                                                                                        |
-| Timeouts     | The shared HTTP client's `LOOM_HTTP_CLIENT_TIMEOUT_S` (20 s; `LOOM_HTTP_CLIENT_CONNECT_TIMEOUT_S`, 5 s, to connect). The query path uses `LOOM_MEMORY_SEARCH_EMBED_BOUND_S` (2.5 s) per attempt and `LOOM_MEMORY_SEARCH_EMBED_BOUND_RETRIES` (1), then 503 `EMBED_TIMEOUT`. |
-| Health       | Calls report to `/v1/health`. A cancellation is not a provider failure.                                                                                                                                                                                                     |
+| Concern      | Behaviour                                                                                                                                                                                                                   |
+| ------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Retry        | Transport errors and 408, 409, 425, 429, 500, 502, 503, 504; `LOOM_EMBEDDING_RETRY_ATTEMPTS` (3) attempts, exponential backoff (0.5 s base, `LOOM_EMBEDDING_RETRY_MAX_WAIT_S` cap, 10 s).                                   |
+| Input guard  | Inputs are token-counted first (8191 tokens for OpenAI, 2048 for Gemini); an oversize input raises instead of being truncated.                                                                                              |
+| Output guard | An empty vector, a width mismatch or a non-finite value raises `MalformedEmbedding`.                                                                                                                                        |
+| Timeouts     | The shared HTTP client's `LOOM_HTTP_CLIENT_TIMEOUT_S` (20 s; `LOOM_HTTP_CLIENT_CONNECT_TIMEOUT_S`, 5 s, to connect). A search's embeds have their own bound: see [Search embeddings](failure-and-recovery.md#backpressure). |
+| Health       | Calls report to `/v1/health`. A cancellation is not a provider failure.                                                                                                                                                     |
 
 ### Changing the embedder
 
@@ -161,7 +162,8 @@ name no one and skip the gateway's check. See the [CLI reference](../reference/c
 
 `embedding_worker` covers the rest. It embeds `embedding_dim = 0` stubs newest first; a
 stub labelled with an older model is embedded under the served one and the old stub
-tombstoned. A memory with no embedding row first gets a stub under the served model,
+tombstoned. A memory with no embedding row, once older than
+`orphan_vector_reconcile_grace_seconds`, first gets a stub under the served model,
 copying its `status`, `invalid_at` and attestation. The tracker pass re-embeds rows
 another model wrote.
 
@@ -172,22 +174,52 @@ A cosine of 0.4 means different things to different embedders. The search gates
 (conflict, duplicate) are cosine thresholds, so a model swap would move all of them.
 
 With `LOOM_ADAPTIVE_THRESHOLDS` on (the default), `calibrate_embedder` in
-`server/memory/app/embedder_calibration.py` derives them at boot. It embeds three built-in
-corpora (paraphrase pairs, question-to-fact pairs, distractor pairs) and reads their
-cosine distributions (`derive_thresholds`). Memory paraphrases use document/document
-vectors; question/fact and distractor pairs use query/document vectors. `code.calibrate`
-explicitly uses query/document vectors for its authored query/code positives in both
-positive distributions, including the persisted conflict and duplicate gates:
+`server/memory/app/embedder_calibration.py` derives them at boot. It embeds five built-in
+corpora (paraphrase pairs, question-to-fact pairs, distractor pairs, and rule paraphrase and
+rule distractor pairs) and reads their cosine distributions (`derive_thresholds`). Memory
+paraphrases and both rule corpora use document/document vectors; question/fact and
+distractor pairs use query/document vectors. `code.calibrate` explicitly uses
+query/document vectors for its query/code positives in both positive
+distributions, including the persisted conflict and duplicate gates, and keeps the built-in
+rule corpora. Its probes come from
+the namespace's documented functions (the doc comment's first paragraph as the query, the
+function without it as the positive, a function in another language or another
+directory two levels deep as the distractor, or another file when every function shares
+one language and directory), or from a fixed corpus for a namespace that yields fewer
+than 20 such probes or whose probes do not separate (below):
 
-| Threshold     | Derived as                                 |
-| ------------- | ------------------------------------------ |
-| noise floor   | distractor p90 + 0.02                      |
-| abstain       | noise floor + 0.05                         |
-| query rewrite | max(question-fact p10, noise floor + 0.01) |
-| HyDE fallback | max(question-fact p25, query rewrite)      |
-| rerank skip   | max(question-fact p75, HyDE fallback)      |
-| conflict      | paraphrase p50                             |
-| duplicate     | paraphrase p75                             |
+| Threshold         | Derived as                                           |
+| ----------------- | ---------------------------------------------------- |
+| noise floor       | distractor p90 + 0.02                                |
+| abstain           | noise floor + 0.05                                   |
+| query rewrite     | max(question-fact p10, noise floor + 0.01)           |
+| HyDE fallback     | max(question-fact p25, query rewrite)                |
+| rerank skip       | max(question-fact p75, HyDE fallback)                |
+| conflict          | paraphrase p50                                       |
+| duplicate         | paraphrase p75                                       |
+| instruction close | max(rule paraphrase p10, rule distractor p90 + 0.02) |
+
+The instruction close cut is the one `memory.instructions_plan` lists a rule as close to a
+line of the repository's instruction file at
+([repository instructions](../features/memory/repo-instructions.md)). A rule pair is a
+short instruction-file rule and a reworded memory of it; a rule distractor pair is two
+different rules of such a file. Rule lines are reworded harder than memory-shaped
+paraphrases, so the conflict gate, the median of those, would let most reworded rules
+through; the p10 lists most of them, and the distractor floor keeps an embedder that scores
+any two rules high from listing every rule. A calibration published by a build before the
+cut holds 0, and the plan compares with the conflict gate until a calibration writes one:
+`loom recalibrate` or the weekly `recalibration` pass for the cluster's, `code.calibrate`
+for a namespace's.
+
+`code.calibrate` caps abstain at the 10th percentile of the query-to-function cosines
+it measured on its probe pairs (up to `LOOM_CODE_CALIBRATE_PROBES`, 200 by default, or
+the fixed corpus) and keeps the noise floor 0.05 under it; the trigger gates are then
+clamped to that floor. When the distractors' 90th percentile reaches the pairs' 75th,
+no cosine separates a right function from an unrelated one: a namespace's own probes are
+then set aside for the fixed corpus, and on the fixed corpus the cap is skipped and the
+calibration has no confidence scale. The 10th-percentile cap describes the probe
+pairs, not the namespace: it places no bound on how often search abstains for a function the
+sample did not draw, or for a query whose correct hit never enters the candidate set.
 
 Each search resolves thresholds in three tiers:
 
@@ -213,9 +245,9 @@ Each search resolves thresholds in three tiers:
 - With adaptivity off and a real embedder other than `text-embedding-3-small` (the model
   the scalar gates were tuned for), boot logs a warning. You own re-benching.
 - The `recalibration` worker (weekly, `LOOM_RECALIBRATION_ENABLED`, on the leader)
-  re-runs the probe, publishes the result as the cluster calibration,
-  warns on a drift of 0.05 or more, and re-probes namespace corpora with at least 5
-  similar and 3 distractor pairs.
+  re-runs the probe, publishes the result as the cluster calibration and warns on a
+  drift of 0.05 or more. Per-namespace calibrations come only from `code.calibrate`,
+  which the `code_calibration` worker also runs (`LOOM_CODE_CALIBRATION_ENABLED`).
 
 **Why.** Deriving thresholds from the model's own distribution makes an embedder swap a
 configuration change. The cost: thresholds are statistical. A namespace corpus whose
@@ -396,7 +428,11 @@ effort leaves the format in place and a refused format leaves the effort. A 400 
 inside the sent schema (a keyword the API does not take) rejects that schema, not the
 model's structured output: the call is re-sent without the format, the directive still
 names the schema, and later requests send theirs. It strips code
-fences and marks the system block cacheable.
+fences and marks the system block cacheable, for the provider's default five minutes;
+inside `cache_ttl` (the deferred-extraction worker's replays) the breakpoint asks for
+the lifetime the scope names, one hour unless `LOOM_EXTRACTION_QUEUE_PROMPT_CACHE_TTL`
+is `5m`, and a 400 that names the lifetime drops it for the model like any refused
+field.
 The caller parses (`server/llm/json_text.py`).
 
 **Request shape per model.** `server/llm/traits.py` seeds documented sampling
@@ -413,7 +449,8 @@ reasoning effort and an output cap), and their providers' responses teach them o
 traits once per model per process:
 
 - a 400 naming a field the model does not take (`temperature`, `reasoning_effort` or
-  `reasoning`, an `output_config`, a cap field under its other name) drops that field:
+  `reasoning`, an `output_config`, a cap field under its other name, the prompt-cache
+  lifetime) drops that field:
   the call is re-sent without it, and later calls leave it out. An error `param` that
   names a field the request cannot go without (`input`, `messages`, the Responses
   `max_output_tokens`) drops nothing;
@@ -448,8 +485,9 @@ them. `LOOM_LLM_ANTHROPIC_EFFORT` sends a thinking effort to Claude models.
   that need less wrap the call (HyDE on `memory.search` waits
   `LOOM_MEMORY_SEARCH_HYDE_TIMEOUT_S`, 6 s).
 - **Fallback model.** `LOOM_LLM_FALLBACK_MODEL` wraps the client in `FallbackLLMClient`
-  (`server/llm/fallback.py`). It hands the call to the second model on an outage
-  (transport error, retryable status, timeout) or a rejected request (400, 413, 422);
+  (`server/llm/fallback.py`). It hands the call to the second model on an outage the
+  client's retries could not clear (`PROVIDER_UNAVAILABLE`: a transport error, a retryable
+  status or a timeout on the last try) or a rejected request (400, 413, 422);
   401, 403 and 404 propagate. Each hand-over is logged and counted (`loom.llm.fallback`),
   and the result names the model that answered. Fallbacks do not chain.
 - **Missing API key.** An OpenAI or Anthropic client without its key uses the fake
@@ -523,10 +561,10 @@ the shared HTTP client also carries non-model calls, which name no customer.
   nor fill the batch ahead of other orgs); code ingest skips its repositories, freezing its
   whole code index. A conflict mark older than the sweep's hour when the org comes back is past
   the sweep, as a judge lost in an outage is: the write stands as made. The check runs in
-  `require()`, before provider-health recording, so a refusal is never a provider failure. With
-  no customer or identity header a job's batch of several orgs is one call, unless an org in it
-  is switched off: `customer.groups` then splits it by org, so the switch refuses that org's
-  call and the others go on.
+  `require()`, before provider-health recording, so a refusal is never a provider failure. A
+  job's batch of several orgs is one call per org (`customer.groups`), with or without a
+  customer header: the usage meter bills each call's spend to the org it names, and the switch
+  refuses one org's call while the others go on.
 
 **Why headers, not a token per customer.** The gateway already knows Loom as one service
 (its token); a credential per org would mean thousands to issue, rotate and revoke for no
@@ -541,15 +579,15 @@ templates; `customer.require()` renders them from the call's attribution, and th
 them beside the customer header on every chat, embedding, rerank and classify request to the
 gateway.
 
-| Placeholder   | A request                                                                       | A job (`customer.for_org`)                                    |
-| ------------- | ------------------------------------------------------------------------------- | ------------------------------------------------------------- |
-| `{org}`       | the org it addresses                                                            | the row's org                                                 |
-| `{namespace}` | the namespace the transport recorded                                            | the row's namespace                                           |
-| `{subject}`   | the token's subject                                                             | the row's writer, else the agent whose own namespace it is in |
-| `{agent}`     | `<agent>` of an agent's subject, `sa:<trust>:<agent>`                           | the same, of that subject                                     |
-| `{tenant}`    | its trust's one required value of the claim `LOOM_INFERENCE_TENANT_CLAIM` names | the same                                                      |
-| `{email}`     | a person's address: the subject, or its verified directory spelling             | the same                                                      |
-| `{user_id}`   | the request's `user_id`, else the subject                                       | the row's `user_id`, else the subject                         |
+| Placeholder   | A request                                                                                                        | A job (`customer.for_org`)                                    |
+| ------------- | ---------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------- |
+| `{org}`       | the org it addresses                                                                                             | the row's org                                                 |
+| `{namespace}` | the namespace the transport recorded                                                                             | the row's namespace                                           |
+| `{subject}`   | the token's subject                                                                                              | the row's writer, else the agent whose own namespace it is in |
+| `{agent}`     | `<agent>` of an agent's subject, `sa:<trust>:<agent>`                                                            | the same, of that subject                                     |
+| `{tenant}`    | its trust's one required value of the claim `LOOM_INFERENCE_TENANT_CLAIM` names                                  | the same                                                      |
+| `{email}`     | a person's address: the subject, or its verified directory spelling                                              | the same                                                      |
+| `{user_id}`   | the user the request's op ledger row names (its `user_id`, or the user its token is pinned to), else the subject | the row's `user_id`, else the subject                         |
 
 - **Empty is left out.** A header whose template renders empty is not sent, so a bare
   placeholder is left out when its value is unknown; text around a placeholder is sent as
@@ -581,7 +619,10 @@ gateway.
   first token exchange). Only the deployment's own calls (`customer.system()`) name no one.
 - **One identity per call.** A job that batches rows (the embedding worker, `loom reembed`, a
   model rebuild) groups them by the identity they render (`customer.groups`), so one call never
-  carries two agents' texts, and one agent's rows in several namespaces share a call.
+  carries two agents' texts, and one agent's rows in several namespaces share a call. The
+  entity extractor also groups by namespace, user and session: its cost cap and cost events
+  count by namespace, and each answer is served to readers scoped to its row's user or
+  session.
 - **Reads.** A trust's claims (`loom.machine_identities`), a namespace's owner and an account's email are read at
   most once a minute per process. A failed read serves the copy in hand; with none the call is
   held (`identity.IdentityUnread`, one of `customer.HOLDS`): it waits rather than go out as
@@ -608,7 +649,12 @@ gateway.
   and the shared model client sends it again before it is deferred, including after a redirect.
   Neither answer is retried further or handed to the fallback model, `/v1/health` reads
   nothing from either, and the org's switch is untouched. Both are `customer.HOLDS`, so a job
-  preserves the work without spending an attempt.
+  preserves the work without spending an attempt. A `code.search` whose listwise pick is
+  the refused call does not answer them: it keeps its ranking and sets
+  `retrieval_work.pick_failed`, as after a failed pick call, since the gateway refused
+  the pick's model and no other call of the search. The call that writes the cause
+  sentence after a confident pick is a stage of its own (`code_cause`) on the same
+  model: refused, the search keeps its picks and sets `retrieval_work.cause_failed`.
 - **A job's hold.** After that answer, a job's calls (`customer.for_org`) for the identity to
   the same origin, path and model are held: refused by the request hook (`gateway.sending`) with
   nothing sent, for `LOOM_INFERENCE_REFUSAL_COOLDOWN_SECONDS` after a refusal and the answer's
@@ -728,7 +774,7 @@ the gate the fast posture and `context.pack` use; the other listed guards use
   namespace's `rerank_endpoint` and the code and knowledge search defaults
   (`LOOM_CODE_SEARCH_RERANK_DEFAULT`, `LOOM_KNOWLEDGE_SEARCH_RERANK_DEFAULT`) do not run; a
   reranker the request names runs, except `builtin:openai` and code.search's
-  `builtin:pick`, which keep the fused order.
+  `builtin:pick`, which keep the fused order; with no pick there is no cause sentence.
 - `tracker.duplicate_check` and `tracker.answer`: no rerank or uncertainty judge; `code.bisect_candidates`:
   no rerank. Each keeps the deterministic answer it already falls back to.
 - `memory.ask` and `code.ask` answer 409 `READS_LLM_FREE` naming the setting unless the
@@ -739,6 +785,8 @@ the gate the fast posture and `context.pack` use; the other listed guards use
   asks for the evidence alone and returns it with its unknowns, no answer.
 - The sampled retrieval-quality judge queues nothing: both transports record a search's quality inside
   the same mark.
+- `namespace.tune` with `draft_entity_types`: no type drafts and no read of their sample; `skipped`
+  names the setting. Its other drafts call no model.
 
 Writes (`memory.set_from_messages` extraction, the conflict judge, `knowledge.synthesize`, session briefs)
 and the background workers still call models.

@@ -16,14 +16,14 @@ from server.core import pg
 from server.core.ch import get_client
 from server.core.datetimes import naive_utc_now
 from server.core.error_summary import error_summary
-from server.core.errors import BackendUnavailableError, LoomServerError
+from server.core.errors import BackendUnavailableError, ChecksRequiredError, LoomServerError
 from server.core.hashing import served_content_sha256
 from server.identity.domain.read_scope import WHOLE_NAMESPACE
 from server.memory.api.models_crud import (
     MemoryRestoreInput,
     MemoryRestoreOutput,
 )
-from server.memory.app import blacklist_guard, webhooks
+from server.memory.app import blacklist_guard, graph_write_marks, webhooks
 from server.memory.app.provenance import writer_actor
 from server.memory.domain.excerpt import build_excerpt
 from server.memory.domain.temporal_sql import SERVED_STATUSES
@@ -35,6 +35,7 @@ from server.memory.store.rows import (
     version_over,
     version_time,
 )
+from server.observability import degradations
 from server.observability.budget_shape import note_budget_shape
 
 if TYPE_CHECKING:
@@ -122,6 +123,12 @@ async def _insert_restore(
             policy=policy,
             on_commit=on_commit,
         )
+        graph_write_marks.note_rows([row])  # the row holds its pairs again
+    except ChecksRequiredError as e:
+        # The key holds no live row to read the hash of a `high` row from: its history
+        # serves the version this restore brings back.
+        e.mark_hash_read(e.DELETED_ROW_READ)
+        raise
     except _DocumentFailed as failed:  # it carries its cause's summary
         outcome = "is left owed" if owes_document else "failed"
         log.warning(
@@ -286,6 +293,7 @@ async def _plain_restore_finishes_an_undo(
     try:
         return await _an_undos_restore(input, memory_id, version)
     except Exception as e:  # noqa: BLE001 — an unread record is no restore to finish
+        degradations.partial("memory.restore", "undo_record_unread", e)
         log.warning(
             "memory.restore: Undo record read failed for %s: %s", memory_id, error_summary(e)
         )
@@ -722,6 +730,9 @@ async def handle_memory_restore(input: MemoryRestoreInput) -> MemoryRestoreOutpu
             tombstoned_at=None,
             invalid_at=_invalid_at_after_restore(existing),
             expires_at=None,
+            # A move's tombstone names the row it moved to; the restored row stays at its
+            # key. A deleted duplicate keeps naming its original.
+            duplicate_of=existing.duplicate_of if existing.status == "duplicate" else "",
         )
         # Its search document mirrors the delete's logic, for every memory type.
         mirror = functools.partial(

@@ -244,7 +244,7 @@ def _schedule_trace_log(
                     [row],
                     settings={"async_insert": 1, "wait_for_async_insert": 0},
                 )
-            except Exception as e:  # noqa: BLE001
+            except Exception as e:  # noqa: BLE001 — a ledger row, never the answer
                 log.warning("%s write failed (non-fatal): %s", table, e)
 
     after_write.schedule(_bg(), name="memory.search.trace_log")
@@ -419,7 +419,7 @@ async def _start_actual_work(input: MemorySearchInput) -> tuple[dict[str, Any], 
             actual_work["enumeration_shaped"] = True
             from server.observability.metrics import record_enumeration_shaped
 
-            record_enumeration_shaped(namespace=input.namespace)
+            record_enumeration_shaped()
     except Exception as e:  # noqa: BLE001 — a signal never fails a read
         log.debug("enumeration-shape check failed: %s", e)
 

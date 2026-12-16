@@ -317,7 +317,7 @@ async def test_a_later_attaching_cell_updates_with_its_configured_orgs_unplaced(
 async def test_a_later_attaching_cell_refuses_other_configured_orgs_before_any_write(
     coordinator, monkeypatch, orgs
 ):
-    """Until it serves, a later cell keeps its configured orgs: a target naming others
+    """A later cell keeps the configured orgs it registered: a target naming others
     refuses before the directory publish and before the local write, so no finish is
     left to be refused after the cell's Postgres moved."""
     run, _events = coordinator
@@ -333,7 +333,7 @@ async def test_a_later_attaching_cell_refuses_other_configured_orgs_before_any_w
 
     monkeypatch.setattr(cell_update_run.probe, "post", forbidden)
     monkeypatch.setattr(cell_update_pg, "write", forbidden)
-    with pytest.raises(cell_control.Refused, match="must be serving before configured orgs change"):
+    with pytest.raises(cell_control.Refused, match="configured orgs are fixed at registration"):
         await run.configuration()
 
 
@@ -361,5 +361,42 @@ async def test_a_later_attaching_cell_refuses_other_configured_orgs_before_scim_
     )
     monkeypatch.setattr(cell_update_run.cell_scim, "check", forbidden)
     monkeypatch.setattr(cell_control, "claim", forbidden)
-    with pytest.raises(cell_control.Refused, match="must be serving before configured orgs change"):
+    with pytest.raises(cell_control.Refused, match="configured orgs are fixed at registration"):
         await run.start(SimpleNamespace(conn=object()))
+
+
+def suffixed(suffix: str) -> dict:
+    taken = value()
+    return {**taken, "fields": {**taken["fields"], "org_host_suffix": suffix}}
+
+
+@pytest.mark.parametrize("backfilled", [False, True])
+def test_taking_org_hosts_needs_the_org_backfill_closed(monkeypatch, backfilled) -> None:
+    """A cell takes org hosts only once every org placed on it has its directory row: an
+    org placed before the directory and not backfilled would answer 421 on its host."""
+    run = cell_update_run.Run(None, Namespace(cell="first"), httpx.URL("http://r"), None)
+    run.state = cell_update_pg.State("dep-first", True, "first", "enforced", value(), None)
+    reads = []
+
+    async def transaction(work):
+        return await work()
+
+    async def done(conn):
+        reads.append(conn)
+        return backfilled
+
+    run.owner = SimpleNamespace(conn="conn", transaction=transaction)
+    monkeypatch.setattr(cell_update_pg, "backfilled", done)
+    import asyncio
+
+    if backfilled:
+        asyncio.run(run.org_host_precondition(suffixed("orgs.example.test")))
+    else:
+        with pytest.raises(cell_control.Refused):
+            asyncio.run(run.org_host_precondition(suffixed("orgs.example.test")))
+    assert reads == ["conn"]
+    # Another field's update, or the suffix the cell already takes, reads nothing more.
+    asyncio.run(run.org_host_precondition(value("new")))
+    run.state = replace(run.state, current=suffixed("orgs.example.test"))
+    asyncio.run(run.org_host_precondition(suffixed("orgs.example.test")))
+    assert reads == ["conn"]

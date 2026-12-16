@@ -265,10 +265,10 @@ def test_session_judging_and_contrasts_record_no_failure_when_held(monkeypatch, 
     llm = SimpleNamespace(complete=_raise(error))
     result = so.DistillResult()
     ch = _CH([{"org": "acme", "namespace": "n", "session_id": "s", "summary_text": "x"}])
-    asyncio.run(so.label_sessions(ch, llm, so.DistillConfig(), result))
+    asyncio.run(so.label_sessions(ch, llm, so.DistillConfig(), result, refused=()))
     assert result.failures == [] and ch.inserted == []
     monkeypatch.setattr(so, "_contrast_pair", _raise(error))
-    asyncio.run(so.distil_contrasts(ch, llm, so.DistillConfig(), result))
+    asyncio.run(so.distil_contrasts(ch, llm, so.DistillConfig(), result, refused=()))
     assert result.failures == [] and result.reflections_written == 0
 
 
@@ -390,10 +390,17 @@ def test_a_held_commit_ends_the_entrys_pass_with_no_error(monkeypatch, error) ->
     monkeypatch.setattr("server.workers.cost_event.emit_worker_cost_event_for", lambda **k: None)
     result = ps.CodeIngestResult()
     cfg = SimpleNamespace(org="acme", namespace="code-a", git_dir="/x", label="a")
-    stream = ps.CommitStream(cfg, object(), "h", "w", ["c1", "c2"], result)
+    state: dict[str, str] = {}
+
+    class _Repo:
+        async def set_state(self, org: str, ns: str, key: str, value: str, **k: Any) -> None:
+            state[key] = value
+
+    stream = ps.CommitStream(cfg, _Repo(), "h", "w", ["c1", "c2"], result)
     stream._ctx = {}
     assert asyncio.run(stream.step(clock=None)) is False
-    assert not result.errors and stream.remaining == 0  # the watermark stays at "w"
+    assert not result.errors and stream.remaining == 0
+    assert state == {ps.SLICE_KEY: "w..c1:0"}  # the watermark stays at "w"
 
 
 @held
@@ -514,29 +521,32 @@ def test_a_bulk_write_answers_a_held_conflict_check(monkeypatch, error) -> None:
     from server.memory.app import bulk_set
     from server.memory.app import conflicts as cf
 
-    async def policy(*_a, **_k) -> str:
-        return "auto_reinforce"
-
     async def threshold(*_a, **_k) -> float:
         return 0.85
 
     monkeypatch.setattr(cf, "check_on_commit", _raise(error))
-    # the call's one policy and threshold read, without a ClickHouse
-    monkeypatch.setattr(cf, "namespace_conflict_policy", policy)
+    # the type's threshold read, without a ClickHouse
     monkeypatch.setattr(cf, "_resolve_threshold", threshold)
     entry = SimpleNamespace(memory_type="semantic", memory_key="k", valid_at=None)
     put = SimpleNamespace(
-        org="acme", namespace="n", agent="a", user_id="-", run_id="-", valid_at=None
+        org="acme",
+        namespace="n",
+        agent="a",
+        user_id="-",
+        session_id="-",
+        run_id="-",
+        valid_at=None,
     )
     with pytest.raises(type(error)):  # not "unchecked": the org's write is held
         asyncio.run(
             bulk_set._bulk_conflict_verdicts(
                 put,
                 [{}],
-                [(entry, "v", None, None, None)],
+                [(entry, "v", [], None, None)],
                 [(0, None, None, None)],
                 [[0.1]],
                 floors={},
+                ns_row=None,
             )
         )
 
@@ -665,7 +675,14 @@ def test_a_bootstrap_slice_held_at_a_file_leaves_its_cursor(monkeypatch, error) 
     monkeypatch.setattr(bs, "bootstrap_embedder", lambda: object())
     monkeypatch.setattr(settings, "code_ingest_round_files", 0)
     bs.reset_embed_breaker()
-    cfg = SimpleNamespace(org="acme", namespace="code-a", git_dir="/g", path_prefixes=[], label="r")
+    cfg = SimpleNamespace(
+        org="acme",
+        namespace="code-a",
+        git_dir="/g",
+        path_prefixes=[],
+        label="r",
+        embed_reuse_from="",
+    )
     repo = _Repo()
     with pytest.raises(type(error)):  # the leg's held clause skips the repository
         asyncio.run(bs.index_slice(cfg, repo, "sha"))
@@ -685,6 +702,9 @@ class _IngestRepo:
 
     async def set_state(self, org: str, ns: str, key: str, value: str, **k: Any) -> None:
         self.state[key] = value
+
+    async def rewrite_state(self, org: str, ns: str, key: str, value: str, **k: Any) -> None:
+        self.state[key] = value  # the reconcile's owed-dependents record
 
     async def live_file_hashes(self, org: str, ns: str) -> dict[str, str]:
         return {"a.py": "old", "b.py": "old"}

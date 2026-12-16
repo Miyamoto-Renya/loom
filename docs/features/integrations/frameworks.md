@@ -85,8 +85,17 @@ families.
 
 | Retriever                | `page_content`  | `id`                                                                                | `metadata`                                                                                        |
 | ------------------------ | --------------- | ----------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
-| `LoomKnowledgeRetriever` | the chunk       | `<namespace>/<source_uri>#<chunk_idx>`                                              | `source_uri`, `chunk_idx`, `similarity`, `section`, `namespace`, `tags`                           |
+| `LoomKnowledgeRetriever` | the chunk       | `<namespace>/<source_uri>#<chunk_idx>`                                              | `source_uri`, `chunk_idx`, `similarity`, `section`, `namespace`, `tags` and the stale signal      |
 | `LoomMemoryRetriever`    | the memory text | none: a key is unique per agent, user and session, and a search reads every agent's | `namespace`, `memory_key`, `memory_type`, `similarity`, `source`, `valid_at` when the row has one |
+
+The stale signal is the hit's `code_state`, `stale_note` and `use_guidance`, each only
+when the hit carries it: whether the code a section describes changed since it was
+written, what changed and where to fix the text
+([living documents](../living-documents.md#what-a-search-hit-says)), and what to check
+before relying on the chunk
+([using retrieved guidance](../memory/history-and-provenance.md#using-retrieved-guidance)).
+The LangChain.js, LlamaIndex and DSPy retrievers and the Python Google ADK memory service
+carry it too.
 
 | Field                                         | Retriever | Default                                   | Effect                                                                               |
 | --------------------------------------------- | --------- | ----------------------------------------- | ------------------------------------------------------------------------------------ |
@@ -103,10 +112,10 @@ A LangChain agent built with `create_agent` runs on LangGraph: pass `LoomStore` 
 as its `store` for long-term memory.
 
 Install the TypeScript SDK and its framework peer with
-`npm install @clickhouse/loom@1.3.0 '@langchain/core@^1.0.0'`.
-The TypeScript retrievers extend `BaseRetriever` from `@langchain/core` and take the same
-options in camelCase, with the memory retriever's user, session, run and agent in one
-`scope`:
+`npm install @clickhouse/loom@1.4.1 '@langchain/core@^1.0.0'`.
+The TypeScript retrievers extend `BaseRetriever` from `@langchain/core`, return the same
+documents and take the same options in camelCase, with the memory retriever's user,
+session, run and agent in one `scope`:
 
 ```ts
 import {
@@ -125,7 +134,7 @@ const memories = await new LoomMemoryRetriever(agent, { scope: { userId: "alice"
 `LoomRetriever` searches the namespace's documents (`knowledge.search`) as a LlamaIndex
 `BaseRetriever`, for a query engine, a chat engine or a retriever tool. `LoomMemoryBlock`
 is a long-term memory block for LlamaIndex's `Memory`. Install with
-`pip install 'clickhouse-loom[llamaindex]==1.3.0'` (`llama-index-core` 0.14).
+`pip install 'clickhouse-loom[llamaindex]==1.4.1'` (`llama-index-core` 0.14).
 
 Call the block directly if your application holds the current turn and does not need
 LlamaIndex to manage a short-term chat store. Pass a connected
@@ -165,8 +174,9 @@ For retrieval, call `await LoomRetriever(loom_agent, similarity_top_k=3).aretrie
 `retrieve` (and a sync query engine) needs a `SyncAgent`; `aretrieve` also accepts a
 `SyncAgent`. A node's text is the chunk, its id `<namespace>/<source_uri>#<chunk_idx>`,
 its score the similarity, and its metadata `source_uri`, `chunk_idx`, `section` (when
-the chunk has one), `namespace` and `tags`, of which only `source_uri` and `section` reach
-the text a synthesizer sends the model. A query engine takes the retriever with
+the chunk has one), `namespace`, `tags` and the [stale signal](#langchain). Of these,
+`source_uri`, `section`, `code_state` and `stale_note` reach the text a synthesizer sends
+the model; the stale signal is not embedded. A query engine takes the retriever with
 `RetrieverQueryEngine.from_args(LoomRetriever(agent), llm=...)` and the LLM you use.
 
 | `LoomRetriever` argument | Default | Effect                                                                        |
@@ -224,9 +234,23 @@ acknowledging an unsent extraction. The native framework owns its overflow archi
 
 ## Haystack
 
-`LoomDocumentStore` implements Haystack 3.5's `DocumentStore` protocol, and
-`LoomRetriever` is a native retrieval component over Loom knowledge search. Install
-`pip install 'clickhouse-loom[haystack]==1.3.0'` (`haystack-ai>=3.5,<3.6`).
+Needs a running Loom server whose indexing and search providers are configured.
+Those providers may cost money.
+
+`LoomDocumentStore` implements the document-store protocol, and `LoomRetriever`
+is a retrieval component over Loom knowledge search. Install with
+`pip install "clickhouse-loom[haystack]"`. The `haystack` extra requires
+`haystack-ai>=3.5,<4`. Adapter tests install that extra's lower bound and the
+newest release the range allows, so the next run installs a Haystack 3.x release
+after one is published. Haystack 4 stays outside the range until the adapter has
+been run against it. See
+[framework adapters](../../development/testing.md#framework-adapters).
+
+`count_documents` and `filter_documents` list every document in the store and
+download each one. Retrieval asks `knowledge.search` for 100 chunks, the wire
+maximum (`MAX_SEARCH_TOP_K` in `server/knowledge/domain/documents.py`), then
+returns distinct documents. Repeated chunks can leave fewer than `top_k`
+documents.
 
 ```python
 from haystack import Document, Pipeline
@@ -265,11 +289,11 @@ deletions can partially finish when a request fails. Concurrent writes can retur
 conflict from Loom; duplicate checks are not a transaction across writers.
 
 The retriever accepts `top_k` from 1 to 100 and `search_mode` of `hybrid` (default),
-`semantic` or `lexical`. It searches only this store in this namespace, then hydrates
-full documents and removes repeated chunk hits. Results are ranked by their first
-matching chunk among at most 100 candidates; repeated chunks or concurrent deletions
-can leave fewer than `top_k` documents. Use Haystack's native `FilterRetriever` over
-the same store when filtering all documents instead of ranking a query.
+`semantic` or `lexical`. It searches only this store in this namespace. The search
+always requests 100 chunks, then hydrates full documents and removes repeated chunk
+hits, keeping each document's first hit. Repeated chunks or concurrent deletions can
+leave fewer than `top_k` documents. Use Haystack's native `FilterRetriever` over the
+same store when filtering all documents instead of ranking a query.
 
 Haystack's trusted-module policy also applies to serialized pipelines. Loading a
 pipeline containing this adapter requires the application to trust the installed
@@ -284,8 +308,8 @@ directly from the imported component works as in the example.
 shape of DSPy's own `dspy.retrievers.Embeddings`: a program calls it in `forward` and gets
 a `dspy.Prediction` whose `passages` are the texts, with `sources`, `scores` and
 `metadata` in the same order, so the program can cite what it used. `as_tool()` hands the
-same search to `dspy.ReAct`. From the root of the Loom checkout that supplies this
-guide, install with `pip install './sdk/python[dspy]'` (`dspy` 3.5.x).
+same search to `dspy.ReAct`. Install with `pip install 'clickhouse-loom[dspy]==1.4.1'`
+(`dspy` 3.5.x).
 
 ```python
 import dspy
@@ -320,10 +344,10 @@ The adapter does not use `dspy.configure(rm=...)` and `dspy.Retrieve`: DSPy 3.5'
 own retrievers (`dspy.retrievers.Embeddings`) are plain callables that a program calls or
 hands to `dspy.ReAct` as a tool.
 
-| Retriever                | passage         | source                                 | `metadata`                                                                                        |
-| ------------------------ | --------------- | -------------------------------------- | ------------------------------------------------------------------------------------------------- |
-| `LoomKnowledgeRetriever` | the chunk       | `<namespace>/<source_uri>#<chunk_idx>` | `source_uri`, `chunk_idx`, `similarity`, `section`, `namespace`, `tags`                           |
-| `LoomMemoryRetriever`    | the memory text | `<namespace>/<memory_key>`             | `namespace`, `memory_key`, `memory_type`, `similarity`, `source`, `valid_at` when the row has one |
+| Retriever                | passage         | source                                 | `metadata`                                                                                                 |
+| ------------------------ | --------------- | -------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `LoomKnowledgeRetriever` | the chunk       | `<namespace>/<source_uri>#<chunk_idx>` | `source_uri`, `chunk_idx`, `similarity`, `section`, `namespace`, `tags` and the [stale signal](#langchain) |
+| `LoomMemoryRetriever`    | the memory text | `<namespace>/<memory_key>`             | `namespace`, `memory_key`, `memory_type`, `similarity`, `source`, `valid_at` when the row has one          |
 
 `scores` is each hit's similarity, rounded to four places. The retrievers take the same
 search fields as the LangChain retrievers above (`k`, default 3, `search_tags`,
@@ -345,7 +369,7 @@ model keeps and reads long-term memory in Loom during a run. To use the tools wi
 extra installs `openai-agents` 0.24.
 
 ```bash
-pip install 'clickhouse-loom[openai-agents]==1.3.0'
+pip install 'clickhouse-loom[openai-agents]==1.4.1'
 ```
 
 Pass a connected [Loom agent](../../reference/python-sdk.md#construction), a model already
@@ -408,12 +432,9 @@ the same name reads the same Python history for the same session id and user, an
 handoff between agents of one run keeps it. Python and TypeScript histories are separate
 because the frameworks use different item formats.
 
-The native session examples below use batch writes and require the Loom SDK and server
-from the same source checkout as this guide. From that checkout, install the Python SDK
-with `pip install './sdk/python[openai-agents]'` and
-[run the server from source](../../development/local-development.md#running-the-server-from-source)
-with the Postgres memory authority. The published 1.3.0 SDKs do not make the batch writes
-described here.
+The native session examples below use batch writes, which need the Loom 1.4.1 SDK and
+server or later, with the server on the
+[Postgres memory authority](../../operations/postgres.md).
 
 Bind the application's existing protection family before constructing either
 native session. The instance retains constructor and callback client families,
@@ -484,7 +505,7 @@ For a TypeScript tool without `LoomSession`, install the published SDK, the
 supported OpenAI Agents SDK peer and Zod:
 
 ```bash
-npm install @clickhouse/loom@1.3.0 '@openai/agents@>=0.22.0 <0.23.0' zod@4
+npm install @clickhouse/loom@1.4.1 '@openai/agents@>=0.22.0 <0.23.0' zod@4
 ```
 
 `loomTools(agent, scope)` from `@clickhouse/loom/integrations/openai-agents` exposes
@@ -565,7 +586,7 @@ const result = await run(assistant, "What type of seat do I usually prefer?", { 
 agents share the namespace's memory. Set it on the `Crew`, not on an `Agent`: when CrewAI
 copies a crew (`kickoff_for_each`, `train`, `test`) it rebuilds each agent's memory as its
 own `Memory`, with a local store, and keeps only the crew's. Install with
-`pip install 'clickhouse-loom[crewai]==1.3.0'` (`crewai` 1.15, Python 3.11 to 3.13).
+`pip install 'clickhouse-loom[crewai]==1.4.1'` (`crewai` 1.15, Python 3.11 to 3.13).
 
 Create fresh agents and tasks for each run. Assign tasks only to agents from that run:
 CrewAI updates each agent's crew reference when it starts. Pass the authenticated user's
@@ -695,7 +716,7 @@ and acts through tools. `LoomRecallPolicy` is a policy that adds the Loom memori
 the latest user message to the prompt, and `loom_tools` returns Loom's agent verbs as AG2
 tools, the same `AgentTools` as the [OpenAI Agents SDK](#openai-agents-sdk) adapter, so the
 model writes memories with `loom_remember`. Install with
-`pip install 'clickhouse-loom[ag2]==1.3.0'` (`ag2` 1.3.x). This uses the `ag2` API.
+`pip install 'clickhouse-loom[ag2]==1.4.1'` (`ag2` 1.3.x). This uses the `ag2` API.
 Use the [AutoGen](#autogen) integration for `autogen_agentchat` agents; neither
 adapter supports the legacy `autogen` API.
 
@@ -841,7 +862,7 @@ across conversations, and the application runs its commands. `AsyncLoomMemoryToo
 memory tool bases and run those commands against Loom: each file is a Loom document, so
 every agent of the namespace reads the same files, `knowledge.search` finds what they say,
 and the files stay in the Loom deployment. Install with
-`pip install 'clickhouse-loom[claude-memory]==1.3.0'` (`anthropic` 2.11.x).
+`pip install 'clickhouse-loom[claude-memory]==1.4.1'` (`anthropic` 2.11.x).
 
 ```python
 import anthropic
@@ -864,7 +885,7 @@ async with Agent(org="acme", namespace="support") as loom_agent:
 In TypeScript, `loomMemoryTool(agent, { store }, extras)` returns the SDK's `betaMemoryTool`
 (with `extras` such as `cache_control`) over the same documents (`@anthropic-ai/sdk` is an
 optional peer dependency, 1.8.x or 1.11.x). Install the SDK and native peer with
-`npm install @clickhouse/loom@1.3.0 '@anthropic-ai/sdk@>=1.11.0 <1.12.0'`:
+`npm install @clickhouse/loom@1.4.1 '@anthropic-ai/sdk@>=1.11.0 <1.12.0'`:
 
 ```ts
 import { loomMemoryTool } from "@clickhouse/loom/integrations/claude-memory";
@@ -912,7 +933,7 @@ Give each user their own namespace when users must not read each other's files.
 `memory_service=`. ADK's own memory tools read it: `preload_memory` searches with the
 user's message before each model call and adds the matches to the prompt, and
 `load_memory` lets the model search. A callback saves each turn. Install with
-`pip install 'clickhouse-loom[google-adk]==1.3.0'` (`google-adk` 2.14.x).
+`pip install 'clickhouse-loom[google-adk]==1.4.1'` (`google-adk` 2.14.x).
 
 ```python
 from google.adk.agents import LlmAgent
@@ -976,7 +997,7 @@ responses through the retained families. Exact deletion remains a reference oper
 | `add_session_to_memory` | the text of the session's events, without the ones a rewind took back, sent to `memory.set_from_messages` (400 messages a call, the op's cap); Loom extracts the facts and resolves duplicates and conflicts. A session added again is extracted again, so a callback that runs every turn, as `after_agent_callback` does, saves that turn's events, as in the example                                                                                                                                                               |
 | `add_events_to_memory`  | the same for the events given, such as the latest turn; a call without a `session_id` raises `ValueError`, since Loom files a turn's verbatim chunks by session. A turn saved before a later rewind keeps its memories: the app deletes its facts by the ids a search returns, and its verbatim passages stay until [erasure](../memory/retention-and-erasure.md) removes them                                                                                                                                                        |
 | `add_memory`            | one `memory.set` per entry with text (an entry without text is skipped) under `<key_prefix>/<first 20 hex of sha256(user and text)>`, its `timestamp` as the memory's `valid_at` when it is ISO 8601 (one without a zone is read as local time, as ADK writes its own)                                                                                                                                                                                                                                                                |
-| `search_memory`         | `memory.search` of the user's memories, followed by `knowledge.search` for remaining slots; with `honour_abstain`, leaves out memories below Loom's floor and abstaining memory results; each entry's `custom_metadata` carries `similarity` and `source`, and its `timestamp` is `valid_at` when the row has one                                                                                                                                                                                                                     |
+| `search_memory`         | `memory.search` of the user's memories, followed by `knowledge.search` for remaining slots; with `honour_abstain`, leaves out memories below Loom's floor and abstaining memory results; each memory entry's `custom_metadata` carries `similarity` and `source`, and its `timestamp` is `valid_at` when the row has one. A knowledge entry's `custom_metadata` carries `source: "knowledge"`, `source_uri`, `chunk_idx` and the [stale signal](#langchain)                                                                           |
 | `delete_memory`         | the entry id carries its key, session, writer and searched version. `memory.delete_version` deletes that exact row only; a rewritten or missing version is a no-op. Passages, summaries, knowledge hits and facts without writer/version metadata have no deletion id. Use [erasure](../memory/retention-and-erasure.md) for their content. A call without an id does nothing. Adding the session again can extract the fact again; [`blacklist.add`](../memory/conflicts-and-refusal.md#refusal-the-blacklist) refuses future writes |
 
 Events keep their text parts only: the model's thoughts and tool calls and results are not
@@ -992,8 +1013,8 @@ sent, and neither is `custom_metadata` or an entry's `author` and `id`.
 | `key_prefix`                 | `adk`    | the prefix of `add_memory`'s keys; an empty one is refused                                     |
 
 The TypeScript service implements `@google/adk` 2.5's `BaseMemoryService` interface
-(`npm install @clickhouse/loom@1.3.0 @google/adk@~2.5`). It exposes
-`addSessionToMemory` and `searchMemory`;
+(`npm install @clickhouse/loom@1.4.1 @google/adk@~2.5`; its dependencies need Node 22.17
+or later). It exposes `addSessionToMemory` and `searchMemory`;
 that interface has no individual-memory deletion or event-append method. Both SDKs
 use the same derived Loom session for the same user and ADK session id. TypeScript
 options are `appName`, `topK`, `honourAbstain` and `defer`, with the Python defaults.
@@ -1034,7 +1055,7 @@ extracted memories and searchable documents in the user's deployment.
 ## Agno
 
 `LoomMemoryDb` implements Agno 3.2's `BaseDb` user-memory methods for one user and
-store. Install `pip install 'clickhouse-loom[agno]==1.3.0'` (`agno>=3.2,<3.3`). Pass it to a
+store. Install `pip install 'clickhouse-loom[agno]==1.4.1'` (`agno>=3.2,<3.3`). Pass it to a
 `MemoryManager`; configure the agent's session database separately if needed.
 
 ```python
@@ -1129,8 +1150,8 @@ refuses a `SyncAgent`. Message history stays with the caller, who passes it to e
 `loomTools(agent, scope)` returns Loom's agent verbs as Mastra tools built with
 `createTool`, keyed by name as a Mastra `Agent` takes them: the same `AgentTools` as the
 [OpenAI Agents SDK](#openai-agents-sdk) adapter. `@mastra/core` 1.83.x is an
-optional peer dependency, and needs Node 22.13 or later. Install with
-`npm install @clickhouse/loom@1.3.0 '@mastra/core@>=1.83.0 <1.84.0'`.
+optional peer dependency whose dependencies need Node 22.22 or later. Install with
+`npm install @clickhouse/loom@1.4.1 '@mastra/core@>=1.83.0 <1.84.0'`.
 
 ```ts
 import { Agent as MastraAgent } from "@mastra/core/agent";
@@ -1147,7 +1168,7 @@ const assistant = new MastraAgent({
 
 `LoomMemoryStorage` implements the native `MemoryStorage` domain. It keeps mutable
 threads, complete message payloads and resource working memory in Loom through the SDK.
-For native storage, also run `npm install @mastra/memory@1.41.1`.
+For native storage, also run `npm install --save-exact @mastra/memory@1.41.2`.
 
 For automatic native memory, the app supplies `conversationCapture`, a `SessionCapture`
 restored for the complete logical conversation family:
@@ -1238,8 +1259,8 @@ goes on.
 `loomTools(agent, scope)` returns Loom's agent verbs as an AI SDK `ToolSet`, the record
 `generateText`, `streamText` and the SDK's agents take as `tools`: the same `AgentTools` as
 the [OpenAI Agents SDK](#openai-agents-sdk) adapter. `ai` 7.x is an optional peer
-dependency, and needs Node 22.12 or later (the package is ESM-only). Install with
-`npm install @clickhouse/loom@1.3.0 'ai@>=7.0.0 <8.0.0'`.
+dependency (the package is ESM-only). Install with
+`npm install @clickhouse/loom@1.4.1 'ai@>=7.0.0 <8.0.0'`.
 
 ```ts
 import { generateText, stepCountIs } from "ai";
@@ -1372,8 +1393,8 @@ write and caps the rows one ranked search asks for.
 
 ## LangGraph.js
 
-This example requires an SDK build that exports `@clickhouse/loom/integrations/langgraph`.
-The published `@clickhouse/loom@1.3.0` package does not have this export.
+This example needs `@clickhouse/loom` 1.4.1 or later, which exports
+`@clickhouse/loom/integrations/langgraph`.
 
 `LoomStore` extends `BaseStore` from `@langchain/langgraph-checkpoint`, an optional
 peer dependency (1.2.3 or later in the 1.x line). Install it next to the SDK, and
@@ -1445,7 +1466,7 @@ your configured Strands `model` to the agent.
 For Python, install both SDKs:
 
 ```sh
-pip install 'clickhouse-loom==1.3.0' 'strands-agents==1.68.0'
+pip install 'clickhouse-loom==1.4.1' 'strands-agents==1.68.0'
 ```
 
 ```python
@@ -1463,10 +1484,10 @@ async with Agent(org="acme", namespace="support", agent="assistant") as loom_age
     await agent.invoke_async("Which seat should I pick for my trip?")
 ```
 
-For TypeScript, use Node.js 22 or later and install both SDKs:
+For TypeScript, use Node.js 22.13.0 or later and install both SDKs:
 
 ```sh
-npm install @clickhouse/loom@1.3.0 @strands-agents/sdk@1.27.0
+npm install @clickhouse/loom@1.4.1 @strands-agents/sdk@1.27.0
 ```
 
 ```ts
@@ -1543,7 +1564,7 @@ async with Agent(org="acme", namespace="support", session_protection=protection)
     )
 ```
 
-Install with `pip install 'clickhouse-loom[pipecat]==1.3.0'` (`pipecat-ai` 1.16.x).
+Install with `pip install 'clickhouse-loom[pipecat]==1.4.1'` (`pipecat-ai` 1.16.x).
 
 The [text-only example](https://github.com/ClickHouse/loom/blob/main/sdk/python/examples/pipecat_text_memory.py)
 uses a canned reply and requires the application's existing trusted session pointer.

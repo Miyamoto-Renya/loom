@@ -58,6 +58,7 @@ jobs:
               "+  cancel-in-progress: " + EXPRESSION + PR_EVENT + " }}",
               "+",
           ]
+          PACKAGE_VERSION = re.compile(r'version = "[0-9A-Za-z.+-]+"')
 
 
           class ReviewError(ValueError):
@@ -150,10 +151,37 @@ jobs:
               return added == CONCURRENCY_LINES and "\n".join(added + [" permissions:"]) in patch
 
 
+          def package_version_only(path, file):
+              # The converter leaves the SDK's own package out of the snapshot, so a release's
+              # version bump changes nothing in it. The bump must sit in one hunk that opens at
+              # the file's first line, `[package]`, so every line above it is in view, and no
+              # other line above it may read as a header: a line inside a string only refuses more.
+              if path != "sdk/rust/Cargo.toml" or file["status"] != "modified":
+                  return False
+              patch = file.get("patch")
+              if not isinstance(patch, str) or (file.get("additions"), file.get("deletions")) != (1, 1):
+                  return False
+              # TOML ends a line only at a newline and allows an indented header.
+              hunk, *lines = patch.split("\n")
+              changed = [i for i, line in enumerate(lines) if line.startswith(("+", "-"))]
+              return (
+                  hunk.startswith("@@ -1,")
+                  and lines[:1] == [" [package]"]
+                  and len(changed) == 2
+                  and not any(
+                      line.startswith("@@") or line[1:].lstrip().startswith("[")
+                      for line in lines[1 : changed[-1]]
+                  )
+                  and all(PACKAGE_VERSION.fullmatch(lines[i][1:]) for i in changed)
+              )
+
+
           def affects_snapshot(path, file):
               parts = path.split("/")
               if path in SNAPSHOT_WORKFLOWS:
                   return not scheduler_only(file)
+              if package_version_only(path, file):
+                  return False
               if ".cargo" in parts or ".mvn" in parts or parts[-1] in {"Cargo.toml", "Cargo.lock", "pom.xml"}:
                   return True
               if path.startswith("sdk/java/"):
@@ -163,6 +191,9 @@ jobs:
               module = parts[0].partition(".")[0]
               if module in sys.stdlib_module_names or module in {"sitecustomize", "usercustomize"}:
                   return True
+              # Cargo reads no Markdown when it resolves the graph.
+              if path.startswith("sdk/rust/") and path.endswith(".md"):
+                  return False
               # Rust runs the converter and its tests before publishing the resolved graph.
               return path.startswith(("sdk/rust/", ".github/scripts/"))
 
@@ -175,16 +206,12 @@ jobs:
                   raise ReviewError("Cannot verify the dependency snapshot inputs")
               if len(data["files"]) >= COMPARE_FILE_LIMIT:
                   raise ReviewError("Too many changed files to verify the dependency snapshot inputs")
-              merge_base = data["merge_base_commit"]["sha"]
-              if not isinstance(merge_base, str) or not re.fullmatch(r"[0-9a-f]{40}", merge_base):
-                  raise ReviewError("Invalid merge base for dependency snapshot comparison")
               for file in data["files"]:
                   paths = [file["filename"]]
                   if file["status"] == "renamed":
                       paths.append(file["previous_filename"])
                   if any(affects_snapshot(path, file) for path in paths):
                       raise ReviewError("Dependency snapshots are incomplete and snapshot inputs changed")
-              return merge_base
 
 
           def blocked_changes(change):
@@ -246,9 +273,9 @@ jobs:
                   if not next_page(link, endpoint, canonical_endpoint, page):
                       result = {"changes": total, "blocked_advisories": blocked, "findings": findings}
                       if head_snapshot_missing:
-                          merge_base = check_snapshot_inputs(repository_url, base, head, token, opener)
-                          if merge_base != base:
-                              check_snapshot_inputs(repository_url, merge_base, base, token, opener)
+                          # The compare reads from the merge base, so it holds only this
+                          # pull request's changes; the base branch's are not its to review.
+                          check_snapshot_inputs(repository_url, base, head, token, opener)
                           result["snapshot_inputs"] = "unchanged"
                       return result
               raise ReviewError("Dependency changes exceed the page limit; review is incomplete")

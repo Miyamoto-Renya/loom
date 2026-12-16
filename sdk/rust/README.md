@@ -46,8 +46,9 @@ toolchain.
 application's dependencies. The crate name is `clickhouse-loom`; Rust imports it
 as `clickhouse_loom`.
 
-The repository build uses reqwest with Rustls and HTTP/2. It also depends on
-serde, serde_json, Tokio, rand, uuid, httpdate, log and derive_more.
+The crate uses reqwest with Rustls and HTTP/2. It also depends on
+serde, serde_json, Tokio, rand, uuid, httpdate, log, derive_more, base64,
+unicode-general-category, tempfile, filetime, hostname and, on Unix, libc.
 
 ## Use
 
@@ -70,7 +71,6 @@ use clickhouse_loom::{Client, SearchRequest, SetRequest};
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let bot = Client::builder("dev", "local", "my-agent")
         .base_url("http://localhost:7777")
-        .api_key("")
         .build()?;
     let mut write = SetRequest::new("deploy_window", "Deploy Tue/Thu, never Friday");
     write.memory_type = Some("semantic".into());
@@ -108,13 +108,69 @@ Server setup is covered in the
 ## Configuration
 
 `Client::builder(org, namespace, agent)` accepts `base_url`, `api_key`, `timeout`,
-`user_id`, `session_id`, `run_id`, `retry`, `pacing` and `ratelimit_max_wait`.
+`user_id`, `session_id`, `run_id`, `retry`, `pacing`, `ratelimit_max_wait`,
+`profile`, `credential_provider`, `consumer`, `session_protection` and
+`declare_session_protection`.
 The default timeout is 60 seconds per attempt. It covers the whole HTTP request
-and response body. The server address comes from `LOOM_BASE_URL`, defaulting to
-`http://localhost:7777`. The token comes from `LOOM_API_KEY`; without a token,
-requests carry no Authorization header.
-Explicit settings override the environment. `.api_key("")` disables authorization.
-Empty environment values are treated as unset.
+and response body. An explicit `.base_url(...)` selects the server. Otherwise,
+the SDK uses the profile or provider's server when it has one, then
+`LOOM_BASE_URL`, then `http://localhost:7777`. An explicit server must match a
+profile or provider's server binding.
+
+### Authentication
+
+A nonempty `.api_key(...)` uses that token. Alternatively, select
+`.profile(...)` or `.credential_provider(...)`; configure only one of these
+credential sources. An explicit profile or provider takes precedence over
+`LOOM_API_KEY`.
+
+Without an explicit credential source, the SDK checks:
+
+1. A nonempty `LOOM_API_KEY`.
+2. The profile selected by `LOOM_PROFILE` (default `default`) in
+   `.loom/credentials` in the user's home directory, if its server matches the
+   selected server.
+3. The first line of `.loom/token` in the user's home directory.
+
+`.api_key("")` and empty environment values are treated as unset; they do not
+disable credential discovery. Requests carry no Authorization header only when
+no credential is found, or an explicit provider returns an empty token. For an
+unauthenticated local connection, check that no matching stored login or legacy
+token is present.
+
+Sign in with the Loom CLI, then select that profile:
+
+```bash
+loom login --profile team
+```
+
+```rust
+use clickhouse_loom::Client;
+
+let bot = Client::builder("my-org", "my-namespace", "rust-agent")
+    .profile("team")
+    .build()?;
+let memory = bot.get("preference").await?;
+```
+
+The profile supplies its server and tokens. `StoredLogin::from_file(path, profile)`
+reads a profile from an application-selected credentials file; pass it to
+`.credential_provider(...)`. Applications can also implement
+`CredentialProvider` to supply and replace tokens themselves.
+
+Stored login refreshes an access token when it has at most 60 seconds left.
+Concurrent refreshes share a credentials-file lock and save rotated tokens before
+returning them. If renewal is temporarily unavailable, an unexpired token that
+has not been rejected can still be used. Otherwise, the call returns a
+retryable `Error::Credentials`. A revoked refresh token requires `loom login`
+again.
+
+On HTTP 401, the SDK asks the provider to replace the rejected token and resends
+only if it changed. An unchanged token or a second rejection ends authentication
+retries. Fixed API keys are not refreshed. These rules apply to the async and
+blocking clients and to routes outside the op registry.
+
+### Identity and request defaults
 
 Builder identity values apply to declared caller and authorship fields.
 `knowledge_add` and `knowledge_upsert` receive agent and session identity;
@@ -133,6 +189,137 @@ Set requests support JSON values, memory type, tags, TTL, confidence and
 and booleans. Top-level `null` is not accepted. Options are sent only when `Some`;
 zero, false and empty collections remain values. Unset options use server defaults.
 Search requests support top-k, tags, memory type and search mode.
+
+`set`, `get`, `search` and `delete` take those inputs only. The past-time inputs
+(`known_as_of`, `as_of`, `as_of_basis`, `stated_dates_only`, `version`) and the
+review inputs (`reviewed_only`, `include_proposed`, `proposed`, `citations`) are
+on the generated requests `MemorySearchInput`, `MemoryGetInput` and
+`MemorySetInput`, sent with `memory_search(...)`, `memory_get(...)`,
+`memory_set(...)` or `send`. `Client::call` sends any field by name
+(see [Generic calls](#generic-calls)).
+
+```rust
+use clickhouse_loom::{CallOptions, MemorySearchInput};
+
+let result = MemorySearchInput::new("deploy window")
+    .known_as_of("2030-01-01T09:00:00Z")
+    .reviewed_only(true)
+    .send(&bot, CallOptions::default())
+    .await?;
+println!("{} hits, degraded: {:?}",
+    result.data.results.len(), result.metadata.degraded);
+```
+
+### Session protection
+
+A deployment with mirrored sources answers a session-content operation only to a
+client that declares session protection. The declaration is a promise: text of a
+private source reaches nothing the application sends later on its own.
+
+- `.session_protection(store)` gives the client a `SessionProtectionStore`, the
+  durable state of one conversation. The application owns it and gives the same
+  store to every client of that conversation. A store alone sends no declaration.
+- `.declare_session_protection(true)` sends `X-Loom-Session-Protection: v1` on
+  every request. Without a store, `build` fails with `Error::Configuration`.
+
+A store has two methods and two states. `read` returns `Clean` or `Protected`, and
+an error for a missing, damaged or unreadable state. `mark` returns only after the
+protected state is durably stored; the client calls it for every flagged answer and
+for every answer it cannot check. The state only moves from clean to protected. The
+client calls both methods on Tokio's blocking thread pool, so a store may read a
+file or a database. The client's timeouts bound the HTTP exchange and not the
+store: a store call that does not return holds the client's call that waits for it.
+
+```rust
+use clickhouse_loom::{
+    Client, Error, SessionProtectionState, SessionProtectionStore, SetRequest,
+};
+use std::{fs, io::Write, path::PathBuf};
+
+type StoreError = Box<dyn std::error::Error + Send + Sync>;
+
+/// A file the application created, holding `clean`, when the conversation began.
+struct StateFile(PathBuf);
+
+impl SessionProtectionStore for StateFile {
+    fn read(&self) -> Result<SessionProtectionState, StoreError> {
+        match fs::read_to_string(&self.0)?.as_str() {
+            "clean" => Ok(SessionProtectionState::Clean),
+            "protected" => Ok(SessionProtectionState::Protected),
+            _ => Err("unknown session protection state".into()),
+        }
+    }
+
+    fn mark(&self) -> Result<(), StoreError> {
+        // Opened without truncation: a concurrent `read` never sees an empty file.
+        let mut file = fs::OpenOptions::new().write(true).open(&self.0)?;
+        file.write_all(b"protected")?;
+        Ok(file.sync_all()?)
+    }
+}
+
+async fn example(state: PathBuf) -> Result<(), Error> {
+    let client = Client::builder("my-org", "my-namespace", "my-agent")
+        .session_protection(StateFile(state))
+        .declare_session_protection(true)
+        .build()?;
+    client.set(SetRequest::new("deploy_window", "Deploy Tue/Thu")).await?;
+    Ok(())
+}
+```
+
+With a store, the client:
+
+- marks the store before it returns an answer the server flagged with
+  `mirrored: true`, and before it yields the `AssistantEvent::Mirrored` of an
+  assistant stream;
+- withholds an answer or a stream event it cannot check, marks the store and does
+  not retry: a body that is not one JSON object, a body that is not UTF-8 or
+  starts with a byte order mark, one whose arrays and objects nest more than 127
+  deep, a body that did not arrive whole and a flagged answer whose mark the store
+  did not confirm. On the assistant's route these are also an answer that is not
+  an event stream, a stream whose body fails while it is read (a read timeout, a
+  transport failure, the body limit, a byte that is not UTF-8), a body that ends
+  inside an event and an event with empty data;
+- marks the store for an answer that ends before it was checked to its end: a
+  call or a stream the caller drops once the answer began, a stream past its
+  total deadline, and a stream the client stops reading at an event it checked
+  (the text limit, an event of a known kind it cannot read). The caller does not
+  wait for this mark: the client holds back its own automatic sends at once and
+  hands `mark` to the blocking pool or, where no Tokio runtime is entered on the
+  thread that drops it, calls `mark` on that thread before the drop returns;
+- marks nothing for a stream that ends between events: at `[DONE]`, at the
+  server's error event, or where the body ends before `[DONE]`, which returns
+  `AssistantStreamError::Incomplete`;
+- checks every operation answer, every refusal and every body `request_json`
+  decodes; on `request`, it checks a body whose media type names JSON and refuses
+  an event stream read whole (read the assistant's stream through `assistant()`).
+  A document `knowledge_download` served with status 200 is the stored file's
+  bytes and is returned as they are.
+
+With or without a store, the client decodes an answer whose arrays and objects
+nest up to 127 deep, the bound of its JSON decoder, where the other Loom clients
+read 512 deep. The depth is bounded while the answer is parsed, so every value
+of a key written twice counts. With a store a deeper answer is withheld; without
+one, decoding it into a type that keeps the nested value fails with
+`Error::Protocol`. An escape for half of a surrogate pair is read as U+FFFD, and
+a number of any length keeps its digits as written.
+
+`client.with_automatic_capture()` returns a client for what the application sends
+on its own: a hook, a callback, a background flush. Its calls of a session-content
+operation, of an operation this crate does not know and of every route request are
+refused once the store reads protected or cannot be read, and always on a client
+without a store. Calls an agent chose go through the client it was made from,
+which the store's state never refuses. Clones share the store: `with_retry`,
+`with_automatic_capture`, a run handle and the blocking client's calls.
+
+Both failures are `Error` variants, not `Error::Api`, and neither is retryable.
+The file ingest helpers return them inside `Error::Ingest`; read its `source`.
+
+| Variant                               | Category     | Meaning                                                    |
+| ------------------------------------- | ------------ | ---------------------------------------------------------- |
+| `Error::SessionProtectionUnavailable` | `Dependency` | An answer was withheld, or an automatic call had no store. |
+| `Error::AutomaticCaptureSuppressed`   | `Input`      | An automatic call, or a resend of one, was refused.        |
 
 ## Request and response types
 
@@ -170,6 +357,13 @@ async methods and blocking methods. Method names replace dots with
 underscores: `memory.pin` becomes `memory_pin`, and `task.create` becomes
 `task_create`. Every method accepts its typed request and also provides a
 `*_with_options` variant.
+
+A deployment with mirrored sources on answers `knowledge.source.live` and the
+`knowledge.source.worker_*` methods `denied`, and a session-content operation
+such as `memory.set` with 409 `SESSION_PROTECTION_REQUIRED`, to a client that
+sends no declaration. A client built with `.session_protection(store)` and
+`.declare_session_protection(true)` sends it; see
+[Session protection](#session-protection).
 
 The memory facade preserves its public request and response types, and offers
 key-only reads and deletes. It shares the transport with the generated methods:
@@ -266,10 +460,6 @@ when recall credit was not disclosed. An omitted risk label is empty in
 `SearchHit.governed` and `SearchResponse.term_leg`; `retrieval_risk` describes the
 other hits.
 
-The typed error methods and the retry behavior below apply to the SDK installed
-from this checkout. The published `0.1.1` crate exposes the raw `ApiError`
-fields, including `category` and `retryable`.
-
 ```rust
 use clickhouse_loom::Error;
 
@@ -359,6 +549,13 @@ and the total number of HTTP attempts, including pacing rounds. It describes the
 final attempt. Missing or invalid headers stay absent. Without an echoed ID,
 `request_id` is the sent ID.
 
+`CallMetadata` also contains the answer's `degraded` and `ignored_args` notes:
+the fallbacks the answer was served from, and the request fields the server
+served the call without. Both are read from the body of a successful answer of
+any operation and are empty otherwise. Methods without options return the
+response alone: call the `*_with_options` method or `send` to read the notes.
+Routes outside the op registry carry none.
+
 `CallFailure.error` preserves the original `Error` classification and source.
 Its metadata is absent for validation and encoding failures. A network failure
 before response headers has `status=None`; an interrupted response body retains
@@ -434,8 +631,8 @@ and a cumulative `X-Loom-Retry-Count` starting at 0.
 A final transport failure may follow a committed write. An independent call
 generates a different idempotency key; read the result before submitting it again.
 `Client` is `Clone`, `Send` and `Sync`. Clones share the HTTP connection pool
-and rate state and can make concurrent calls. When built from this repository,
-the SDK negotiates HTTP/2 over ALPN for `https` connections and falls back to
+and rate state and can make concurrent calls. The SDK negotiates HTTP/2 over
+ALPN for `https` connections and falls back to
 HTTP/1.1. Plain `http` uses HTTP/1.1. Dropping a call future or applying an
 external timeout stops requests, retry sleeps and pacing sleeps in that future.
 There are no detached retry tasks. Cancellation does not roll back a write or
@@ -480,7 +677,7 @@ The server validates fields and authorizes every operation.
 
 ## Routes outside the op registry
 
-The SDK built from this repository provides `request` and `request_json` for
+The SDK provides `request` and `request_json` for
 routes outside the registry, such as `/v1/whoami`,
 `/v1/me/service_accounts.create` and `/v1/knowledge.upload`:
 
@@ -514,9 +711,10 @@ a route takes the org, namespace and other fields it needs from them.
 `request` returns the whole response of a status below 400 with its status and
 headers; a redirect is returned, not followed. `request_json` decodes the body
 as the requested type; an empty body decodes as an empty object and an invalid
-one is `Error::Protocol`. A status of 400 or higher is `Error::Api`. The SDK
-resends only on a 429, after the server's hint and within the client's pacing
-budget. The HTTP transport does not retry requests. A refused HTTP/2 stream
+one is `Error::Protocol`. A status of 400 or higher is `Error::Api`. On a 429,
+the SDK resends after the server's hint and within the client's pacing budget.
+On a 401, it can resend once with a changed token as described in
+[Authentication](#authentication). The HTTP transport does not retry requests. A refused HTTP/2 stream
 returns `Error::Transport`.
 
 `request_with_options` and `request_json_with_options` accept `CallOptions`
@@ -562,11 +760,10 @@ methods without `.await`.
 
 ## Blocking calls
 
-Enable the feature in the consuming application's `Cargo.toml`:
+Enable the feature in the consuming application:
 
-```toml
-[dependencies]
-clickhouse-loom = { path = "/path/to/loom/sdk/rust", features = ["blocking"] }
+```bash
+cargo add clickhouse-loom --features blocking
 ```
 
 ```rust
@@ -598,6 +795,7 @@ the call sequence, output and cleanup for each program:
 | [memory.rs](examples/memory.rs)                                   | Save → read → lexical search → delete → confirm absence                                  |
 | [operations.rs](examples/operations.rs)                           | Async memory, knowledge and context calls, per-call options, metadata and request `send` |
 | [blocking.rs](examples/blocking.rs)                               | The memory, knowledge and context flow with the blocking client                          |
+| [renew_login.rs](examples/renew_login.rs)                         | Read memory using a stored login profile and its renewal credentials                     |
 | [agent_memory.rs](examples/agent_memory.rs)                       | Travel recall and grounded answers                                                       |
 | [document_search.rs](examples/document_search.rs)                 | Document citations and off-topic abstention                                              |
 | [code_lookup.rs](examples/code_lookup.rs)                         | Selected code lookup with bounded evidence                                               |
@@ -642,6 +840,8 @@ without requiring Loom or a database.
 Generated contract tests decode every operation's request and response and compare
 response defaults with the server schema. HTTP tests check run targets, recall
 filters and write authorship in both client configurations.
+The session protection vector test reads `sdk/testdata/session_protection_vectors.json`,
+which every Loom client shares, so the tests run from a repository checkout.
 
 The authenticated integration job runs `tests/live.rs` against a disposable
 Loom tenant. It checks memory persistence through the legacy and full wire APIs,

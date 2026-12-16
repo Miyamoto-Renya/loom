@@ -358,7 +358,7 @@ async def request(
     return answer
 
 
-async def _acceptance(conn: Any) -> dict[str, Any]:
+async def acceptance(conn: Any) -> dict[str, Any]:
     return {
         "first": dict(row)
         if (row := await conn.fetchrow("SELECT is_first, cell FROM loom.cell_first"))
@@ -375,7 +375,7 @@ async def backout(owner: Owner, call: Call, row: dict[str, Any]) -> None:
     from server.core.schema import pg_migrate
 
     conn = owner.conn
-    before = await owner.transaction(lambda: _acceptance(conn))
+    before = await owner.transaction(lambda: acceptance(conn))
     first = before["first"]
     if first is not None and (first["cell"], first["is_first"]) != (row["cell"], row["is_first"]):
         raise refused("the local first row names another registration")
@@ -395,9 +395,7 @@ async def backout(owner: Owner, call: Call, row: dict[str, Any]) -> None:
 
     async def clear_state() -> None:
         await paired(conn, row)
-        if json.dumps(await _acceptance(conn), sort_keys=True) != json.dumps(
-            before, sort_keys=True
-        ):
+        if json.dumps(await acceptance(conn), sort_keys=True) != json.dumps(before, sort_keys=True):
             raise refused("local acceptance changed: cleanup refused; the cell remains closed")
         await conn.execute("SELECT pg_advisory_xact_lock($1)", pg_migrate.LOCK_KEY)
         await conn.execute("ALTER TABLE loom.cell_first DISABLE TRIGGER cell_first_immutable")
@@ -411,13 +409,16 @@ async def backout(owner: Owner, call: Call, row: dict[str, Any]) -> None:
     await owner.transaction(clear_state)
 
     # Once state is open, a migrating boot cannot recreate the org triggers. The same
-    # session still holds ATTACH; a retry repeats the durable state cleanup first.
+    # session still holds ATTACH; a retry repeats the durable state cleanup first. A
+    # partition's clone is left out: Postgres refuses to drop it, and dropping its
+    # parent's trigger drops it.
     async def clear_triggers() -> None:
         await conn.execute("SELECT pg_advisory_xact_lock($1)", pg_migrate.LOCK_KEY)
         triggers = await conn.fetch(
             "SELECT t.tgname, c.relname FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid "
             "JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'loom' "
-            "AND t.tgname IN ('tenancy_insert', 'tenancy_update', 'tenancy_record')"
+            "AND t.tgname IN ('tenancy_insert', 'tenancy_update', 'tenancy_record') "
+            "AND t.tgparentid = 0"
         )
         for trigger in triggers:
             name, table = (str(trigger[k]).replace('"', '""') for k in ("tgname", "relname"))
