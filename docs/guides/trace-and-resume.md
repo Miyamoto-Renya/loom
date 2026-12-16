@@ -149,7 +149,8 @@ Clear the checkpoint once your scheduler has recorded the job as finished.
 
 `working_memory.set` is listed (`loom_working_memory_set`) on the `coding`, `atomic` and
 `all` toolsets, and runs through `loom_op` on every other toolset except `readonly` and
-`assistant`. `working_memory.get` is not listed on any toolset, including `all`; call it
+`assistant`. A coding-agent plugin's connection on `coding` does not list it
+([endpoint](../reference/mcp.md#endpoint)) and runs it through `loom_op` too. `working_memory.get` is not listed on any toolset, including `all`; call it
 through `loom_op` with `{"op": "working_memory.get", "arguments": {...}}`. An agent:
 
 1. calls `working_memory.set` with `run_id` and `block_key="checkpoint"` after each step;
@@ -192,10 +193,10 @@ and tool observations are not unrestricted recordings of every tool input and ou
    [connect the coding-agent plugin](../getting-started/connect-a-coding-agent.md) to
    the intended namespace with a writer token. For Codex, approve the plugin's hooks;
    an MCP connection alone does not capture the transcript.
-2. The namespace owner enables **Record conversations** on the dashboard's
-   Conversations page. Recording is off by default; changing it with
-   `conversation.set_logging` needs admin access. Capture hooks send new transcript
-   turns when recording is enabled. Do not append the same turns manually.
+2. Turn on **Record conversations** on the dashboard's Conversations page. Recording is
+   off by default; an admin of the namespace, or a writer in a namespace that is their
+   own, turns it on there or with `conversation.set_logging`. Capture hooks send new
+   transcript turns when recording is enabled. Do not append the same turns manually.
 3. Run an ordinary task in that coding-agent session. The run hooks record its goal
    and final response; they do not determine whether the task succeeded. Claude Code's tool hooks submit bounded, redacted observations,
    skipping Loom and harness meta tools and deduplicating repeated file reads. See

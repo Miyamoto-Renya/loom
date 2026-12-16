@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from server.cli._ch import OrgFree, connect_code_plane, connect_declared, reads, writes
-from server.cli.code_run import _identity, _note, _repo_cfg
+from server.cli.code_run import _identity, _local_entry, _note, _repo_cfg, code_command
 
 if TYPE_CHECKING:
     from server.observability.cost_accumulator import _Accumulator
@@ -51,7 +51,7 @@ async def _init(args: argparse.Namespace) -> int:
     from server.code.store.index import CodeRepo
     from server.core.ch import get_client
 
-    cfg = _repo_cfg(args)
+    cfg = _local_entry(_repo_cfg(args))
     git_dir = cfg.git_dir
     if not await asyncio.to_thread(os.path.isdir, git_dir):
         from server.code.app.index.bootstrap import clone_mirror
@@ -79,8 +79,14 @@ async def _init(args: argparse.Namespace) -> int:
     await repo.set_state(org, ns, "repo_branch", cfg.git_branch)
     print(f"seeded code_index_state for ({org}, {ns})")
     await _register_after_init(cfg)
-    print("next: loom code backfill --embed   (or --phase index, then --phase embed)")
+    print(next_line(args))
     return 0
+
+
+def next_line(args: argparse.Namespace) -> str:
+    """What `loom code init` names to run next, on the code namespace it was given."""
+    backfill = code_command(args, "backfill", "--embed")
+    return f"next: {backfill}   (or --phase index, then --phase embed)"
 
 
 async def _export_pairs(args: argparse.Namespace) -> int:
@@ -101,11 +107,12 @@ async def _export_pairs(args: argparse.Namespace) -> int:
 
 async def _reconcile(args: argparse.Namespace) -> int:
     from server.code.app.index import gitrepo
-    from server.code.app.index.reconcile import find_stale_paths, heal
+    from server.code.app.index.dependents import read_owed
+    from server.code.app.index.reconcile import find_stale_paths
     from server.code.store.index import CodeRepo
     from server.core.ch import get_client
 
-    cfg = _repo_cfg(args)
+    cfg = _local_entry(_repo_cfg(args))
     # Without --heal it only reads; with it, it writes the entry `_repo_cfg` resolved.
     if args.heal:
         await connect_declared(get_client(), orgs=(cfg.org,))
@@ -140,7 +147,12 @@ async def _reconcile(args: argparse.Namespace) -> int:
         print(f"  {path}")
     if found.stale_count > args.show:
         print(f"  … {found.stale_count - args.show} more")
-    if not args.heal or not found.stale:
+    if not args.heal:
+        return 0
+    # A record a killed or failed heal left is run even when nothing is stale: once
+    # healed, its files no longer are.
+    owed = await read_owed(repo, cfg.org, cfg.namespace)
+    if not found.stale and not owed:
         return 0
     from server.embedding.embedder import get_embedder
 
@@ -149,13 +161,57 @@ async def _reconcile(args: argparse.Namespace) -> int:
         print("refusing to heal with the fallback embedder; set OPENAI_API_KEY", file=sys.stderr)
         return 2
     todo = found.stale[: args.limit] if args.limit else found.stale
+    return await _heal_owing(repo, cfg, head, todo, owed, embedder)
+
+
+async def _heal_owing(
+    repo: Any, cfg: Any, head: str, todo: list[str], owed: dict[str, Any], embedder: Any
+) -> int:
+    """Heal `todo` and re-resolve the untouched files whose names it changed, as the
+    worker's reconcile does: each batch of `code_reconcile_heal_per_pass` paths is
+    recorded before it is written (`reconcile.owe_dependents`), and the dependents step
+    takes its delta from the rows against that record (`resolve_owed_dependents`), then
+    clears it. A run killed between a heal and its step, or whose step fails, leaves the
+    record, and the next run, or the next reconcile, runs the step from it. The batch
+    bounds the record's size."""
+    from server.code.app.index.pass_budget import CodeIngestResult
+    from server.code.app.index.reconcile import heal, owe_dependents, resolve_owed_dependents
+    from server.settings import settings
+
     print(f"healing {len(todo)} paths with {embedder.model_name} …")
-    res = await heal(repo, cfg, head, todo, embedder=embedder)
+    healed = dict.fromkeys(("files", "chunks_new", "chunks_moved", "symbols_moved", "errors"), 0)
+    ran = dict.fromkeys(("candidates", "reingested", "queued"), 0)
+    outcome = CodeIngestResult()
+    size = max(1, int(settings.code_reconcile_heal_per_pass))
+    stopped = False
+    for start in range(0, max(len(todo), 1), size):
+        batch = todo[start : start + size]
+        await owe_dependents(repo, cfg, owed, batch)
+        if batch:
+            res = await heal(repo, cfg, head, batch, embedder=embedder)
+            healed = {k: n + int(getattr(res, k)) for k, n in healed.items()}
+        # A step that ran and failed on some paths queued them and cleared the record;
+        # only a step that failed outright stops the run.
+        try:
+            deps = await resolve_owed_dependents(
+                repo, cfg, head, owed, result=outcome, reraise=True
+            )
+        except Exception:  # noqa: BLE001 — a failed read or clear of the record included
+            stopped = True
+            break  # its record stays for the next run
+        ran = {k: n + (int(getattr(deps, k)) if deps else 0) for k, n in ran.items()}
+        owed = {}
     print(
-        f"healed files={res.files} chunks_new={res.chunks_new} chunks_moved={res.chunks_moved} "
-        f"symbols_moved={res.symbols_moved} errors={res.errors}"
+        f"healed files={healed['files']} chunks_new={healed['chunks_new']} "
+        f"chunks_moved={healed['chunks_moved']} symbols_moved={healed['symbols_moved']} "
+        f"errors={healed['errors']}"
     )
-    return 0 if res.errors == 0 else 1
+    print(
+        f"dependents: candidates={ran['candidates']} re-extracted={ran['reingested']} "
+        f"closure_bound={outcome.closure_resolved} queued={ran['queued']} "
+        f"errors={len(outcome.errors)}"
+    )
+    return 0 if healed["errors"] == 0 and not outcome.errors and not stopped else 1
 
 
 async def _reembed(args: argparse.Namespace) -> int:
@@ -539,9 +595,16 @@ async def _describe(args: argparse.Namespace) -> int:
     from server.code.store.index import CodeRepo
     from server.core.ch import get_client
     from server.embedding.embedder import get_embedder
-    from server.llm.client import get_llm_client
+    from server.llm.client import get_llm_client, llm_is_fake
     from server.observability import cost_accumulator
 
+    if llm_is_fake():
+        print(
+            "refusing to describe with the fake llm (LOOM_LLM_PROVIDER=fake, or its "
+            "API key is not set): its echo would be stored as chunk descriptions",
+            file=sys.stderr,
+        )
+        return 2
     await connect_code_plane(get_client(), args)
     org, ns = _identity(args)
     repo = CodeRepo()
@@ -556,19 +619,30 @@ async def _describe(args: argparse.Namespace) -> int:
         )
         return 2
 
-    ranked = await repo.top_summaries(org, ns, embedder.model_name, limit=100000)
-    n_files = max(1, int(len(ranked) * args.top_pct / 100.0))
-    target_paths = [str(r["scope_path"]) for r in ranked[:n_files]]
-    if not ranked:
-        # a first index has no file summaries yet (their worker runs later): every
-        # indexed file, in path order, rather than nothing
-        everything = await repo.live_paths_under(org, ns, "", limit=1_000_000)
-        target_paths = everything[: max(1, int(len(everything) * args.top_pct / 100.0))]
+    # a directory, ending on a path boundary: `src/auth` must not select `src/authorship.py`
+    area = str(getattr(args, "prefix", "") or "").strip().rstrip("/")
+    prefix = f"{area}/" if area else ""
+    ranked = await repo.top_summaries(
+        org, ns, embedder.model_name, module_prefix=prefix, limit=100000
+    )
+    candidates = [str(r["scope_path"]) for r in ranked]
+    if prefix or not ranked:
+        everything = await repo.live_paths_under(org, ns, prefix, limit=1_000_000)
+        live = set(everything)
+        # a delete tombstones a file and its chunks but can leave its rank card; drop
+        # dead cards before the --top-pct slice so a live file is not crowded out
+        candidates = [p for p in candidates if p in live]
+        # a file without a summary yet (a first index: their worker runs later) follows
+        # the ranked ones in path order, so an area is covered whole
+        seen = set(candidates)
+        candidates += [p for p in everything if p not in seen]
+    target_paths = candidates[: max(1, int(len(candidates) * args.top_pct / 100.0))]
     if args.suffix:
         target_paths = [p for p in target_paths if p.endswith(args.suffix)]
     print(
         f"describing chunks in {len(target_paths)} files "
         f"(top {args.top_pct}% by PageRank"
+        + (f" under {prefix}" if prefix else "")
         + (f", suffix {args.suffix}" if args.suffix else "")
         + ")"
     )
@@ -717,7 +791,7 @@ async def _lint_instructions(args: argparse.Namespace) -> int:
 
     from server.code.app.index.instructions_lint import lint_repo, render_report
 
-    cfg = _repo_cfg(args)
+    cfg = _local_entry(_repo_cfg(args))
     repo = None
     if args.symbols:
         from server.code.store.index import CodeRepo
@@ -736,7 +810,7 @@ async def _lint_instructions(args: argparse.Namespace) -> int:
         print(json.dumps(report.to_dict(), indent=2))
     else:
         print(render_report(report, stale_only=not args.all))
-    return 1 if (args.fail_on_stale and report.stale_count) else 0
+    return 1 if (args.fail_on_stale and (report.stale_count or report.drift_count)) else 0
 
 
 async def _stats(args: argparse.Namespace) -> int:
@@ -786,7 +860,7 @@ async def _repack(args: argparse.Namespace) -> int:
     from server.code.store.index import CodeRepo, build_row
     from server.core.ch import get_client
 
-    cfg = _repo_cfg(args)
+    cfg = _local_entry(_repo_cfg(args))
     await connect_code_plane(get_client(), args)
     org, ns = _identity(args)
     repo = CodeRepo()

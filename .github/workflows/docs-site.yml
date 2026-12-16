@@ -1,6 +1,6 @@
 name: docs site
 
-# Publishes legacy redirects and submits changed site URLs after production deploys.
+# Submits changed production documentation URLs after deployment.
 on:
   push:
     branches: [main]
@@ -25,53 +25,30 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  build:
-    name: build
+  docs-tests:
+    name: docs tests
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    permissions:
-      contents: read
-      pages: read # Read the base URL used by the legacy Markdown copies.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          python-version: "3.12"
-      - name: Install the site builder
+          node-version: "22.23.4"
+          package-manager-cache: false
+      - name: Install docs dependencies
+        # npm 10, bundled with Node 22, misses the css-what override on svgo's and node-html-parser's copies.
         run: |
-          python -m pip install --require-hashes --no-deps --only-binary=:all: -r scripts/docs_site/requirements.txt
-      - if: github.ref == 'refs/heads/main' && vars.DOCS_SITE_ENABLED == 'true'
-        name: Read the legacy Pages URL
-        id: pages
-        uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
-      - name: Build legacy documentation redirects
-        env:
-          LOOM_LEGACY_DOCS_URL: ${{ steps.pages.outputs.base_url || 'https://loom.clickhouse.com/docs' }}/
-        run: |
-          mkdocs build --strict
-          python -m scripts.docs_site.redirect_pages site "$LOOM_LEGACY_DOCS_URL"
-      - if: github.event_name != 'pull_request'
-        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
-        with:
-          path: site
-
-  deploy:
-    name: deploy
-    if: github.ref == 'refs/heads/main' && vars.DOCS_SITE_ENABLED == 'true'
-    needs: build
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      pages: write # Deploy the built Pages artifact.
-      id-token: write # Authenticate the Pages deployment.
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    steps:
-      - id: deployment
-        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+          curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
+            --retry 2 --retry-all-errors --retry-max-time 85 --connect-timeout 10 --max-time 40 \
+            https://registry.npmjs.org/npm/-/npm-11.21.3.tgz --output "$RUNNER_TEMP/npm.tgz"
+          echo "e427fe8c4f9772d6e11ffce338ea970be8adcbb79e73f4e4938425dfcb5feb0fb586da76c183c7984e1cd51d44b370d8db6ec0735e3e48bae5609c2406271b4e  $RUNNER_TEMP/npm.tgz" | sha512sum --check --strict
+          tar -xzf "$RUNNER_TEMP/npm.tgz" -C "$RUNNER_TEMP"
+          node "$RUNNER_TEMP/package/bin/npm-cli.js" ci --prefix docs --no-audit --no-fund
+      - name: Run docs tests
+        working-directory: docs
+        run: npm test
 
   indexnow:
     name: indexnow
@@ -95,8 +72,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          # Legacy redirect publication has its own result. Only a successful IndexNow
-          # job advances the comparison point so the next run covers a failed submission.
+          # Only a successful IndexNow job advances the comparison point so the next run
+          # covers a failed submission.
           base=
           page=1
           while [[ -z "$base" ]]; do

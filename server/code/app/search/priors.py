@@ -249,7 +249,8 @@ _TEST_INTENT_TOKENS = frozenset(
 # title fits in 16 lexemes. The opening is of the question as sent: a template heading
 # before the title (`Describe what's wrong`) spends lexemes of it, where the long
 # question trim reads the text without its headings, so a templated body is more often
-# ranked as a report.
+# ranked as a report. The prose of a report is searched in its place only when its
+# opening asks for the same (`pipeline._search_text`).
 _INTENT_HEAD_LEXEMES = 16
 
 
@@ -437,7 +438,7 @@ _STRUCTURAL_KIND_TOKENS: dict[str, str] = {
 
 _FILE_MENTION_RE = re.compile(
     r"(?:^|[\s\"'`(])((?:[\w./-]*/)?[\w.-]+\."
-    r"(?:h|hpp|cpp|cc|cxx|inl|ipp|py|sql|sh|go|rs|ts|tsx|js|java|kt|md|xml|yaml|yml))"
+    r"(?:h|hpp|cpp|cc|cxx|inl|ipp|py|sql|sh|go|rs|ts|tsx|js|java|kt|kts|scala|sc|cs|swift|php|md|xml|yaml|yml))"
     r"(?::\d+)?(?=$|[\s\"'`),;:?!])",
     re.I,
 )

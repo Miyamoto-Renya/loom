@@ -19,7 +19,7 @@ from datetime import datetime
 from typing import Any
 
 from server.core.ch import get_client
-from server.core.ch_writes import batched_insert_settings
+from server.core.ch_writes import batched_insert_settings, encodable_row
 from server.observability.instance import stamp_row
 
 log = logging.getLogger(__name__)
@@ -147,7 +147,7 @@ class AgentEvent:
             "impersonated_by": self.impersonated_by,
             "subject": self.subject,
             "kind": self.kind,
-            "args": dict(self.args),
+            "args": self.args,
             "model": self.model,
             "llm_calls": self.llm_calls,
             "transport": self.transport,
@@ -162,7 +162,8 @@ class AgentEvent:
             # Which process (hostname:pid) and which launcher
             # label. `stamp_row` adds build_commit, instance, instance_label.
         }
-        return stamp_row(row)
+        # `?` stands for what UTF-8 cannot encode, so the insert encodes every row it carries.
+        return encodable_row(stamp_row(row))
 
 
 @dataclass
@@ -350,7 +351,10 @@ async def write_private_event(event: AgentEvent) -> None:
 
 
 async def write_marked_request_event(event: AgentEvent) -> None:
-    """Commit a captured marked request with the server clock, outside the queue."""
+    """Commit a captured marked request with the server clock, outside the queue. Like
+    the queued rows, it is not held to the call's write deadline: the answer waits for
+    it, and a read runs on past the deadline."""
+    from server.core import write_deadline
     from server.core.diagnostics import codes_only
     from server.observability.event_args import marked_request_args
 
@@ -360,9 +364,10 @@ async def write_marked_request_event(event: AgentEvent) -> None:
     row.pop("ts", None)
     row["args"] = marked_request_args(row["args"])
     row["memory_key"] = ""
-    await get_client().insert(
-        "loom.agent_events_private",
-        [row],
-        settings=batched_insert_settings(),
-        required_columns=frozenset({"mirror_marked"}),
-    )
+    with write_deadline.lifted():
+        await get_client().insert(
+            "loom.agent_events_private",
+            [row],
+            settings=batched_insert_settings(),
+            required_columns=frozenset({"mirror_marked"}),
+        )

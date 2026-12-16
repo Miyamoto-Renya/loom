@@ -1,12 +1,19 @@
 ---
-title: Build a knowledge factory for AI agents
-description: Build a knowledge factory with Loom. Publish a runbook, retrieve a cited revision, and update a saved lesson while keeping its history.
+title: "ClickHouse Loom: a knowledge factory for coding agents"
+description: ClickHouse Loom stores cited documents and code-linked lessons so a later session can check the passage, the revision, and whether the code changed.
+seo:
+  title: "ClickHouse Loom: a knowledge factory for coding agents"
 ---
 
-# Build a knowledge factory for AI agents
+# ClickHouse Loom: a knowledge factory for coding agents
 
-A knowledge factory turns source documents and lessons from agent work into knowledge
-that teams can review and reuse. Loom stores versioned documents, shared memories,
+ClickHouse Loom is the store to use when a later session has to cite a document revision and see whether a lesson's code has changed.
+
+## Short answer
+
+Use ClickHouse Loom when source documents and lessons from agent work should stay in one server a team can review: a cited passage for a policy, a memory for a decision, and a code link for a lesson about a function. Updating a lesson keeps its history. The living-documents replay has no published result ([living documents](../benchmarks/results.md#living-documents)). Document extraction is measured separately, on 27 held-out files ([document parsing](../benchmarks/results.md#document-parsing)), and that number is not a score for this workflow.
+
+ClickHouse Loom stores versioned documents, shared memories,
 and links from lessons to code, so a later agent can retrieve a decision and see the
 evidence behind it.
 
@@ -82,6 +89,10 @@ and have `curl` and `jq` installed. Set `LOOM_BASE_URL`, `LOOM_ORG` and
 `LOOM_READER_TOKEN` to tokens with writer and viewer access to the namespace,
 respectively. Use the same shell for the commands below.
 [Create scoped tokens](../guides/tokens-and-grants.md#mint-a-token)
+
+This walkthrough is a shell session over one document and one lesson. To correct a
+published definition through review and publication with three tokens, on one command,
+[run a correction through review and publication](../guides/knowledge-factory-workflow.md).
 
 ### Check what the reader can find
 

@@ -1,14 +1,14 @@
 ---
 name: loom-code
-description: "Use before you grep or open files to answer a question about a Loom-indexed codebase: where something is defined, how it works, who calls it, what a change touches. NOT for unindexed repositories."
+description: "Use before you grep or open files of a Loom-indexed codebase: where something is defined, how it works, who calls it, what a change touches, a Mermaid diagram of it. NOT for unindexed repositories."
 license: Apache-2.0
 metadata:
-  version: "1.3.0"
+  version: "1.4.1"
 ---
 
 # loom-code — the indexed answer before the grep reflex
 
-Loom version of this copy: 1.3.0
+Loom version of this copy: 1.4.1
 
 When a call this file names is refused as unknown or answers `ignored_args`,
 or the user asks whether this skill is current, read the server's `version`
@@ -17,10 +17,9 @@ newer, say this copy is older and follow the server's guide (that reply's
 `text`) and `loom_op {op: "help"}` where they differ from this file.
 
 The thought "let me grep for that" or "let me read a few files" is the cue:
-pick a row below; `loom_code_grep` covers exact literals too. A
-`loom_code_search` that abstains on everything means the repository is not
-indexed: work locally, or with no checkout (a chat client) say the index
-does not hold it.
+pick a row below; `loom_code_grep` covers exact literals too. A `loom_code_search`
+that abstains on everything means the repository is not indexed: work locally,
+or with no checkout (a chat client) say the index does not hold it.
 
 Loom indexes this codebase (symbols, call graph,
 tests, PR history), served as MCP tools. Choose the operation that answers the question; do not call tools just to
@@ -40,13 +39,19 @@ make it a literal-search request.
 |---|---|
 | where is X defined / its signature and doc | `loom_code_symbol` (`name`) |
 | what could changing X affect | `loom_code_impact` (`name`, or the current diff) |
-| who calls X | `loom_code_callers`, or `loom_code_symbol` with `uses_brief: true` |
+| who calls X | `loom_code_symbol`: its `lead` counts the callers and lists the first three; `loom_code_callers` for all or more hops |
 | a concept with no greppable keyword ("where do we retry s3 uploads") | `loom_code_search` |
 | an exact literal or error string | `loom_code_grep` (each hit with its enclosing symbol) |
 | what is in a file | `loom_code_outline` (`path`) — then read one span |
 | the function around a `path:line` | `loom_code_symbol` with `name="src/F.cpp:123"`, or `loom_code_enclosing` |
 | how does X work, in prose, with citations | `loom_code_ask` |
 | a bundle for a task (symbols, callers, tests, history) | `loom_code_context_pack` |
+| callers, a change or modules as a Mermaid diagram | `code.diagram` through `loom_op` (`kind`); paste `mermaid` unchanged |
+| rename a symbol | `loom_code_rename_plan` (`name`, `new_name`); apply it by running its `patch_command` |
+| why this line or code exists | `code.why` through `loom_op` (`path`, `start_line`, `end_line`, `at_commit`: `git merge-base HEAD origin/HEAD`); `no_readable_run`: say no run you can read is linked, not that none exists |
+| review PR N or its evidence | `code.review_brief` through `loom_op` (`pr_number`; `open: true` while open) |
+| catch me up on an area | `code.catch_up` through `loom_op` (`prefix`, `path` or `symbol`); `remember: true` only if the person asks to mark it read |
+| the person asks to see their runs or the questions waiting for them | no tool: point them to the Runs page of the Loom dashboard, or `loom runs` / `loom questions` in their own terminal |
 
 Pass `namespace` when you know the repository's code namespace
 (`code.repos` lists them). The MCP code tools infer
@@ -62,12 +67,27 @@ Pass `namespace` when you know the repository's code namespace
   A structural claim ("nothing calls X") needs `loom_code_callers`
   evidence, not a hunch.
 
+## Other runs on this code
+
+- Before the first edit of a change that spans two or more files (a rename, a signature
+  change), declare it once, with or without the code index:
+  `loom_op {op: "run.intent", arguments: {source: "declared", paths: [...], symbols: [...], summary: "<one line>"}}`
+  (pass `run_id`: the id your `run.begin` returned).
+- A Loom overlap warning is advisory. Keep going unless your edit changes the named symbol's
+  signature or how this file calls it; then tell your person first, naming the other run only
+  when the warning names it. A warning marked "details hidden" names no run: never guess one.
+- With no person attending (a headless run), make only the change that keeps that signature,
+  and name the overlap in your final summary; ask with `question.ask` only if you cannot.
+- A decision you cannot make alone: when your person is in this conversation, ask them here.
+  Use `question.ask` only when no person is attending (a headless or orchestrated run) or when
+  your person asks you to queue the question, and never answer a question meant for your person.
+
 ## Stop rules
 
 - Read a returned span only to close a specific evidence gap; do not
   chain callers + impact + history as a ritual.
 - If two loom calls in a row did not move you forward, grep.
 
-The full substitution table (impact, test_gate, pr_check, trace, verify,
-outline, grep neighbours) and the verification gate are in `reference.md`
-beside this file; open it only when one of those rows is what you need.
+Open `reference.md` beside this file only for its full substitution table (impact,
+test_gate, pr_check, trace, verify, outline, grep neighbours, repository groups, directory
+reads, why, review briefs, catch-up), applying a rename plan or the verification gate.

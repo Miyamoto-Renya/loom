@@ -22,6 +22,7 @@
  */
 
 import type { AccountClient } from "./account.js";
+import { checkOpName } from "./address.js";
 import { LoomClient, type LoomClientOptions, type OpInput, type OpOutput } from "./client.js";
 import type { OpName } from "./generated/ops.js";
 import { blockFor, searchRequest } from "./pointers.js";
@@ -174,12 +175,18 @@ export class Agent {
   /**
    * Call any op with the identity filled in. Fields the op's input does not
    * declare are dropped by the server's model, so stamping all six is safe
-   * for every op; the ones you pass in `body` win.
+   * for every op; the ones you pass in `body` win. A `scope.runId` also labels
+   * the call (`X-Loom-Run-Id`), so an op with no `run_id` field is recorded under
+   * the run; `opts.runId` labels a call without putting the run in its body,
+   * where on a read it would filter to the run's own rows.
    */
-  call<K extends OpName>(name: K, body: Body<K>, scope: Scope = {}, opts?: CallOptions): Promise<OpOutput<K>> {
+  async call<K extends OpName>(name: K, body: Body<K>, scope: Scope = {}, opts?: CallOptions): Promise<OpOutput<K>> {
+    // Before the mentor brief can start: a refused name sends nothing.
+    checkOpName(name);
     if (name !== "mentor.brief") this.startMentorBrief();
     const input = { ...this.identity(scope), ...(body as object) } as OpInput<K>;
-    return this.client.call(name, input, opts);
+    const runId = opts?.runId ?? scope.runId;
+    return this.client.call(name, input, runId === undefined ? opts : { ...opts, runId });
   }
 
   // ---- the memory verbs an agent loop uses -----------------------------------

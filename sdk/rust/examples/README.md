@@ -33,13 +33,17 @@ cargo run --manifest-path sdk/rust/Cargo.toml --example operations
 cargo run --manifest-path sdk/rust/Cargo.toml --features blocking --example blocking
 ```
 
-The empty token is for a local server that permits unauthenticated requests.
-For a team deployment, set `LOOM_API_KEY` to your token before running Cargo.
+An empty `LOOM_API_KEY` leaves credential discovery enabled. For unauthenticated
+local requests, no matching stored login or legacy token may be present.
+For a team deployment, set `LOOM_API_KEY` to your token or sign in with
+`loom login` and select a matching profile through `LOOM_PROFILE`.
+See the [authentication contract](../README.md#authentication).
 
 | Variable            | Default                 | Purpose                                                            |
 | ------------------- | ----------------------- | ------------------------------------------------------------------ |
 | `LOOM_BASE_URL`     | `http://localhost:7777` | Server address, read by the SDK                                    |
-| `LOOM_API_KEY`      | Unset                   | Bearer token; empty means no Authorization header                  |
+| `LOOM_API_KEY`      | Unset                   | Bearer token; empty continues stored credential discovery          |
+| `LOOM_PROFILE`      | `default`               | Stored login profile, used when its server matches `LOOM_BASE_URL` |
 | `LOOM_ORG`          | `dev`                   | Organization, read by each example                                 |
 | `LOOM_NAMESPACE`    | `local`                 | Namespace, read by each example                                    |
 | `LOOM_CHECK_HEALTH` | Unset                   | `1` adds an `ops.health` call in `operations.rs` and `blocking.rs` |
@@ -52,6 +56,20 @@ namespace.
 Writes use the server's configured embedding provider. Indexing may still be
 pending when a search runs. `operations.rs` and `blocking.rs` print search results
 without requiring an immediate hit; `memory.rs` requires its saved key to appear.
+
+## renew_login.rs
+
+The [renew_login.rs](renew_login.rs) example uses a stored login profile to read
+the `preference` memory key. Select a namespace that the login can access:
+
+```bash
+loom login --profile team
+LOOM_NAMESPACE=my-namespace cargo run --manifest-path sdk/rust/Cargo.toml --example renew_login -- team
+```
+
+The profile supplies the server and tokens. The profile argument defaults to
+`default`; `LOOM_NAMESPACE` has no default and must be nonblank. The example
+prints `found: true` or `found: false`.
 
 ## memory.rs
 
@@ -228,12 +246,18 @@ cargo run --manifest-path sdk/rust/Cargo.toml --example agent_memory
 ```
 
 Prints a `Client::probe` report for the required operations and continues even
-when the report lists missing capabilities. Writes three travel facts under unique keys,
-recalls by meaning and asks for a grounded seat-and-meal answer. It omits automatic
-`used` outcomes because returned memory keys can include uncited grounding facts.
-It checks a missing key and HTTP 404 for an
-unknown operation. It attempts deletion of its own keys even after failure.
-An abstaining answer is a valid response; this example prints it.
+when the report lists missing capabilities. Starts a run, writes three travel
+facts under unique keys, recalls by meaning and asks for a grounded seat-and-meal
+answer through the run's client. Ask results do not automatically add keys to run
+completion: `memory_keys` may include uncited evidence, and completion resolves
+bare keys within its scope without binding the cited row's identity. Applications can
+report keys they relied on with `used()` or completion options.
+
+For a non-abstaining answer, the example reads the seat and meal preferences,
+includes them in the final response and explicitly reports their keys with `used()`.
+An abstaining answer completes without these reports. It checks a missing key and
+HTTP 404 for an unknown operation. It attempts
+deletion of its own keys even after failure.
 
 ### document_search.rs
 

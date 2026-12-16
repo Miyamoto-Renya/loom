@@ -27,9 +27,11 @@ indexed head, so a head merged after the indexed head reads as one the mirror la
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 from typing import Any
 
-from server.code.app.index import commit_coverage, gitrepo
+from server.code.app.index import commit_coverage, gitrepo, mirrors
+from server.code.domain.index.state import IndexState
 from server.code.store.index.sql import HISTORY_UNTIL_KEY
 from server.core.ch import sequential_reads
 
@@ -40,22 +42,40 @@ logger = logging.getLogger("loom.code_index.history_bound")
 CHAIN_COMMITS = 200
 
 
-async def contains(git_dir: str, head: str, sha: str) -> bool:
+async def placement(git_dir: str, head: str, sha: str) -> bool | None:
     """Whether the indexed head `head` contains the commit `sha` (equal to it, or an
-    ancestor of it on the mirror at `git_dir`): the bound for a read that names a
-    commit, as `_head_bound` is for a read of the ledger. A namespace with no head
-    indexes nothing and bounds nothing. A commit the mirror cannot place under the
-    head (it lacks one of the two, or this host has no mirror) is not contained."""
-    return not head or bool(await commit_coverage.covered(git_dir, sha, head))
+    ancestor of it on the mirror at `git_dir`); None when the mirror cannot place `sha`
+    under the head (it lacks one of the two, git gave no answer, or this host has no
+    mirror). A namespace with no head indexes nothing and bounds nothing."""
+    return True if not head else await commit_coverage.covered(git_dir, sha, head)
 
 
-async def holds(repo: Any, org: str, ns: str, git_dir: str, sha: str) -> bool:
-    """`contains` against the namespace's indexed head, read now."""
-    return await contains(git_dir, await repo.get_state(org, ns, "git_head"), sha)
+async def contains(git_dir: str, head: str, sha: str) -> bool:
+    """`placement` as the bound for a read that names a commit, as `_head_bound` is for
+    a read of the ledger: a commit the mirror cannot place under the head is not
+    contained."""
+    return bool(await placement(git_dir, head, sha))
+
+
+async def holds(
+    repo: Any, org: str, ns: str, git_dir: str, sha: str, *, index_head: str | None = None
+) -> bool:
+    """`contains` against the namespace's indexed head, read now unless the caller
+    passes the `index_head` it has just read."""
+    head = await repo.get_state(org, ns, "git_head") if index_head is None else index_head
+    return await contains(git_dir, head, sha)
 
 
 async def placed(
-    repo: Any, org: str, ns: str, git_dir: str, tip: str, sha: str, pr_number: int = 0
+    repo: Any,
+    org: str,
+    ns: str,
+    git_dir: str,
+    tip: str,
+    sha: str,
+    pr_number: int = 0,
+    *,
+    index_head: str | None = None,
 ) -> bool:
     """Whether `sha` is read as the head of an unmerged change. It is when the indexed
     head contains it (a change merged inside the head), or when it is off the
@@ -66,31 +86,72 @@ async def placed(
     `tip` is the branch's tip on the mirror, '' when the mirror lacks the branch. Both
     ancestry answers are of two commits, so the mirror is asked once per pair
     (`commit_coverage.covered`); the indexed head and the record are read every time,
-    since either changes while the mirror stands still. A state or record read that
-    fails raises."""
-    if await holds(repo, org, ns, git_dir, sha):
+    since either changes while the mirror stands still (unless the caller passes the
+    `index_head` it has just read). A state or record read that fails raises."""
+    if await holds(repo, org, ns, git_dir, sha, index_head=index_head):
         return True
     if await commit_coverage.covered(git_dir, sha, tip) is not False:
         return False  # on the branch after the indexed head, or git gave no answer
     return not (pr_number and await repo.merged_past_head(org, ns, pr_number))
 
 
-async def pull_head(repo: Any, org: str, ns: str, git_dir: str, branch: str, pr_number: int) -> str:
-    """The mirror's `refs/pull/N/head` for a read of an unmerged change; '' when the
-    mirror lacks it, and for a pull request merged after the indexed head (`placed`).
-    One git process reads the pull head and the branch tip."""
+async def pull_tips(
+    repo: Any, org: str, ns: str, git_dir: str, branch: str, pr_number: int
+) -> tuple[str, str, str]:
+    """(pull head, branch tip, indexed head) of a read of an unmerged change. The head is
+    the mirror's `refs/pull/N/head`; '' when the mirror lacks it, and for a pull request
+    merged after the indexed head (`placed`). The tip is the mirror's
+    `refs/heads/<branch>`, '' when it lacks the branch. One git process reads both. The
+    indexed head is the namespace's `git_head` that `placed` judged the head against,
+    '' when nothing is indexed or the mirror has no pull head to judge. A failed git,
+    state or record read raises."""
     pull, base = gitrepo.pull_head_ref(pr_number), f"refs/heads/{branch}"
     tips = await gitrepo.ref_tips(git_dir, pull, base)
     head, tip = tips.get(pull, ""), tips.get(base, "")
-    return head if head and await placed(repo, org, ns, git_dir, tip, head, pr_number) else ""
+    if not head:
+        return "", tip, ""
+    index_head = str(await repo.get_state(org, ns, "git_head") or "")
+    ok = await placed(repo, org, ns, git_dir, tip, head, pr_number, index_head=index_head)
+    return (head if ok else ""), tip, index_head
 
 
-async def resolve(cfg: Any, repo: Any, head: str) -> int:
+async def pull_head(repo: Any, org: str, ns: str, git_dir: str, branch: str, pr_number: int) -> str:
+    """The pull head of `pull_tips`: '' when the mirror lacks it, and for a pull request
+    merged after the indexed head."""
+    return (await pull_tips(repo, org, ns, git_dir, branch, pr_number))[0]
+
+
+async def resolve(git_dir: str, cfg: Any, repo: Any, head: str) -> int:
     """The bound for `head`, unix seconds: the merge time of the newest ledger change
-    among its first `CHAIN_COMMITS` first-parent commits, else its committer time."""
-    chain = await gitrepo.first_parent_times(cfg.git_dir, head, CHAIN_COMMITS)
+    among its first `CHAIN_COMMITS` first-parent commits on the mirror at `git_dir`,
+    else its committer time."""
+    chain = await gitrepo.first_parent_times(git_dir, head, CHAIN_COMMITS)
+    return await bound_of(cfg, repo, chain)
+
+
+async def bound_of(cfg: Any, repo: Any, chain: Sequence[tuple[str, int]]) -> int:
+    """The bound of the head whose first-parent commits are `chain` (`(sha, committer
+    time)`, the head first), unix seconds: the merge time of the newest ledger change
+    among them, else the head's committer time."""
     landed = await repo.newest_merge_among(cfg.org, cfg.namespace, [sha for sha, _ in chain])
     return int(landed or chain[0][1])
+
+
+async def _indexed_head(cfg: Any, repo: Any) -> tuple[IndexState, str]:
+    """The namespace's state rows and its indexed head, '' when nothing is indexed. The
+    state is read with sequential consistency: the caller may have written `git_head` a
+    moment ago, on another replica."""
+    with sequential_reads():
+        state: IndexState = await repo.all_state(cfg.org, cfg.namespace)
+    return state, str((state.get("git_head") or {}).get("value") or "")
+
+
+async def _write(cfg: Any, repo: Any, state: IndexState, head: str, until: str) -> None:
+    """Write the `history_until` row for `head` (value = `until`, detail = `head`) unless
+    `state` already holds it."""
+    row = state.get(HISTORY_UNTIL_KEY) or {}
+    if (row.get("value"), row.get("detail")) != (until, head):
+        await repo.set_state(cfg.org, cfg.namespace, HISTORY_UNTIL_KEY, until, detail=head)
 
 
 async def publish(cfg: Any, repo: Any) -> None:
@@ -100,17 +161,20 @@ async def publish(cfg: Any, repo: Any) -> None:
     changes. The state is read with sequential consistency: the caller may have written
     `git_head` a moment ago, on another replica. Soft: a failure leaves the row of an
     earlier head, which the reads ignore, so history is unbounded until a later call
-    publishes."""
-    org, ns = cfg.org, cfg.namespace
+    publishes. A host whose disk does not hold the mirror starts no git and writes
+    nothing: the row is left to a pass on a host that has it. The directory alone
+    decides (`mirrors.dir_on_disk`), not `LOOM_GIT_HISTORY`: a writer of `git_head`
+    reads the mirror its own pass cloned, so a host that keeps no mirrors for its
+    history reads still publishes the bound of what it indexed."""
+    ns = cfg.namespace
     try:
-        with sequential_reads():
-            state = await repo.all_state(org, ns)
-        head = str((state.get("git_head") or {}).get("value") or "")
+        git_dir = await mirrors.dir_on_disk(cfg)
+        if not git_dir:
+            return
+        state, head = await _indexed_head(cfg, repo)
         if not head:
             return
-        until = str(await resolve(cfg, repo, head))
-        row = state.get(HISTORY_UNTIL_KEY) or {}
-        if (row.get("value"), row.get("detail")) != (until, head):
-            await repo.set_state(org, ns, HISTORY_UNTIL_KEY, until, detail=head)
+        until = str(await resolve(git_dir, cfg, repo, head))
+        await _write(cfg, repo, state, head, until)
     except Exception as e:  # noqa: BLE001 — never fail a pass or a backfill over an advisory row
         logger.warning("history bound not published for %s: %s", ns, e)

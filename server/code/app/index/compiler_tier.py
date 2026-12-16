@@ -12,25 +12,41 @@ conversion run in subprocesses; the tiers consume the JSON delta.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
+import math
 import os
 import subprocess
+import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, TypedDict, Unpack
 
-from server.code.app.index import erasing, tier_health
-from server.code.app.index.entry_lock import EntryLockHeld, EntryLockLost, check_held, entry_lock
+from server.code.app.index import erasing, shards, tier_health
+from server.code.app.index.entry_lock import (
+    EntryLockHeld,
+    EntryLockLost,
+    check_held,
+    entry_lock,
+    pass_lease,
+)
 from server.code.app.index.git_proxy import GitProxyRefused, NetworkGit
 from server.code.app.index.gitrepo import is_local_remote, upload_pack_args
+from server.code.app.index.output_mask import Unmasked
+from server.code.app.index.pass_budget import cut_key, rotate_to
 from server.code.app.index.producer_inference import worker_owns
 from server.code.app.index.repo_modes import PRIVATE_DIR_MODE, set_repo_dir_mode
 from server.code.app.index.sandbox import JobOptions, run_job, sandbox_available
+from server.code.app.index.scip_delta import DELTA_VERSIONS
 from server.code.app.index.untrusted_files import FileRefused
-from server.code.domain.index.repos import checkout_for
+from server.code.domain.index import tier_health as tier_health_rules
+from server.code.domain.index.repos import checkout_for, externally_indexed
 from server.code.domain.index.tier_health import REFUSAL_HELD
+from server.core import org_registry, pg
 from server.core.errors import caller_text
+from server.core.ttl_cache import TtlCache
+from server.observability import metrics_gauges
 from server.settings import settings
 from server.workers import pass_context
 from server.workers.status import log_pass_errors, record_pass
@@ -42,10 +58,22 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("loom.code_index.compiler_tier")
 
+# The line the converter (scripts/scip_harness/scip_to_delta.py) writes for each
+# document it skipped; a harness run logs the first few of them and the count.
+SKIPPED_WARNING = "scip_to_delta: warning: skipped document"
+_SKIPPED_LOGGED = 5
+
 # The exit code every tier harness gives when the window's base commit is
 # not in the checkout (history rewritten, a squashed or force-pushed branch):
 # the window cannot be diffed, and only a full index can bring the tier back.
 BASE_UNKNOWN_EXIT = 3
+
+
+# Each entry's last run per tier, kept in process: (tier, org, namespace) -> (seconds it
+# took, when it ended). After a restart an entry's run is unknown, so it runs.
+_last_runs: dict[tuple[str, str, str], tuple[float, float]] = {}
+# loom.code.tier_sweep_seconds' active scope: the entries that ran in the last 7 days.
+_ACTIVE_S = 7 * 86400.0  # not a setting: the gauge's documented meaning
 
 
 class BaseUnknown(RuntimeError):
@@ -80,13 +108,22 @@ async def run_tier[R: TierResult](
     extras: Callable[[R], dict[str, Any]] | None = None,
     health_tier: str = "",
 ) -> R:
-    """One pass of a compiler tier over every configured entry it owns.
+    """One pass of a compiler tier over every configured entry it owns, of those this
+    process runs: on a workers pod in Postgres mode, its shard's (`shards.owned`).
+
+    The pass starts at the entry the last one left as its cursor, and ends, marked behind,
+    before an entry whose last run would not fit the time it has left, the cursor on that
+    entry; a full sweep keeps the cursor where it began. So no entry waits more than one
+    sweep of the others, however long they run. An entry that applied a delta or failed
+    records how long it ran (`_note_run`).
 
     `run_repo(repo, cfg, result)` does one entry's work. A `BaseUnknown` clears the
     tier's `watermark` so the next run indexes in full; any other failure is isolated
     to its entry, recorded in `result.errors` and noted on the pass. With
     `entry_locked` the entry's lock is taken without waiting: a full re-index moving
-    the checkout makes the entry a skip, not an error. `runs_repo_code` marks a tier
+    the checkout makes the entry a skip, not an error. Without it, in Postgres mode, the
+    entry's `code_tier:` lease is taken the same way, so two processes never run one
+    entry's tier at once; ClickHouse-only takes none. `runs_repo_code` marks a tier
     that executes the repository's own build (C++ CMake configure): a self-registered
     entry gets it only inside the sandbox. Without the sandbox a self-registered
     entry with a network remote gets no tier at all (`unsandboxed_skip`). With
@@ -95,9 +132,11 @@ async def run_tier[R: TierResult](
     that tree. A failed gc (a checkout this user cannot search) is logged, not recorded:
     a later pass with nothing due could not clear it. Each entry's outcome is its
     `health_tier` record (default: `producer`; `tier_health.record`): a failure, or a
-    success unless `run_repo` returned False (it attempted nothing: the entry was not
-    due) or added a skip. An entry the tier does not own drops its record
-    (`tier_health.forget`)."""
+    success unless `run_repo` added a skip; when it returned False (it attempted nothing:
+    the entry was not due) the entry gets an ok record only if it holds none
+    (`tier_health.owned`), so the tier's records count the entries it owns. An entry
+    the tier does not own, or one another Loom instance indexes (no tier of this
+    deployment runs it), drops its record (`tier_health.forget`)."""
     from server.code.domain.index.repos import configured_repos
     from server.code.store.index import CodeRepo
 
@@ -116,18 +155,29 @@ async def run_tier[R: TierResult](
         except TierDegraded as e:
             await tier_health.record(repo, cfg.org, cfg.namespace, tier, e)
         else:
-            if ran and len(result.skipped) == skips:
-                await tier_health.record(repo, cfg.org, cfg.namespace, tier)
+            await _record_success(repo, cfg, tier, ran=ran, skipped=len(result.skipped) > skips)
         if gc_checkout:
-            await _gc_checkout(cfg, producer)
+            await gc_tier_checkout(cfg, producer)
 
     # Recorded so /v1/admin/workers.status shows last_run_at / outcome and a
     # stalled tier is diagnosable.
     with record_pass(worker) as rec:
         repo = CodeRepo()
-        for cfg in configured_repos():
-            if not await worker_owns(repo, cfg, producer):
+        # A repo whose org is not active on this cell waits.
+        entries = list(
+            org_registry.taken(
+                configured_repos(), await org_registry.work_refused(), lambda c: c.org
+            )
+        )
+        # A workers pod in Postgres mode runs only the entries its shard owns.
+        entries = await shards.owned(entries)
+        _keep_runs(tier, entries)
+        entries = rotate_to(entries, pass_context.resume_cursor(), key=cut_key)
+        started_one = False
+        for cfg in entries:
+            if externally_indexed(cfg) or not await worker_owns(repo, cfg, producer):
                 await tier_health.forget(repo, cfg.org, cfg.namespace, not_run)
+                _last_runs.pop((tier, cfg.org, cfg.namespace), None)
                 continue
             erased = await erasing.being_erased(cfg.org, cfg.namespace)
             if (
@@ -137,31 +187,132 @@ async def run_tier[R: TierResult](
             ):
                 result.skipped.append(f"{cfg.namespace}: {skip}")
                 continue
+            if started_one and (late := _will_not_fit(tier, cfg)):
+                # The pass ends before the entry, behind, and the next one starts there.
+                result.skipped.append(f"{cfg.namespace}: {late}")
+                pass_context.set_cursor(cut_key(cfg))
+                # An entry that failed this pass did not stop it: the time did.
+                pass_context.mark_behind(despite_failures=True)
+                break
+            started_one = True
+            # Where a pass the deadline cuts resumes.
+            pass_context.set_cursor(cut_key(cfg))
             result.repos_checked += 1
             pass_context.set_namespace(cfg.namespace)  # Where a cut pass stopped
             pass_context.check_stop()
-            try:
-                if entry_locked:
-                    async with entry_lock(cfg.org, cfg.namespace, wait=False):
-                        await run_entry(repo, cfg)
-                else:
-                    await run_entry(repo, cfg)
-            except EntryLockHeld as held:
-                reason = f"{cfg.namespace}: entry lock held (full pass running)"
-                logger.warning("%s: %s — skipped (%s)", worker, reason, held.path)
-                result.skipped.append(reason)
-            except Exception as e:
-                logger.exception("%s: %s failed", worker, cfg.namespace)
-                result.errors.append(f"{cfg.namespace}: {type(e).__name__}: {e}")
-                pass_context.note_failure(e, cfg.namespace)
-                if not isinstance(e, EntryLockLost):  # the entry is another host's now
-                    await tier_health.record(repo, cfg.org, cfg.namespace, tier, e)
+            await _visit(worker, tier, repo, cfg, result, run_entry, entry_locked=entry_locked)
+        else:
+            if entries:  # a full sweep: the next pass starts where this one did
+                pass_context.set_cursor(cut_key(entries[0]))
         log_pass_errors(logger, worker, result.errors)
         rec.outcome = tier_outcome(result, **(extras(result) if extras else {}))
     return result
 
 
-async def _gc_checkout(cfg: RepoConfig, producer: str) -> None:
+def _will_not_fit(tier: str, cfg: RepoConfig) -> str:
+    """Why the entry's last run is longer than the time the pass has left; '' when it
+    fits. An entry with no known run fits."""
+    last = _last_runs.get((tier, cfg.org, cfg.namespace))
+    left = pass_context.time_left()
+    if last is None or last[0] <= left:
+        return ""
+    return (
+        f"its last run ({last[0]:.0f} s) would not fit the {left:.0f} s this pass has "
+        "left; the next pass starts here"
+    )
+
+
+def _entry_held(
+    tier: str, cfg: RepoConfig, *, entry_locked: bool
+) -> contextlib.AbstractAsyncContextManager[object]:
+    """What one entry's run holds: its lock with `entry_locked`, else in Postgres mode its
+    `code_tier:` lease; ClickHouse-only nothing."""
+    if entry_locked:
+        return entry_lock(cfg.org, cfg.namespace, wait=False)
+    if pg.enabled():
+        return pass_lease(f"code_tier:{tier}", cfg.org, cfg.namespace)
+    return contextlib.nullcontext()
+
+
+async def _visit[R: TierResult](
+    worker: str,
+    tier: str,
+    repo: CodeRepo,
+    cfg: RepoConfig,
+    result: R,
+    run_entry: Callable[[CodeRepo, RepoConfig], Awaitable[None]],
+    *,
+    entry_locked: bool,
+) -> None:
+    """Run one entry under what it holds (`_entry_held`): a held entry is a skip, any
+    other failure the entry's error. A run that applied a delta or failed is noted with
+    how long it took (`_note_run`). The mirror sweep keeps the entry's mirror and checkout
+    while it runs (`shards.running`)."""
+    applied, failed, started = result.deltas_applied, len(result.errors), time.monotonic()
+    try:
+        with shards.running([cfg]):
+            async with _entry_held(tier, cfg, entry_locked=entry_locked):
+                await run_entry(repo, cfg)
+    except EntryLockHeld as held:
+        reason = (
+            f"{cfg.namespace}: entry lock held (full pass running)"
+            if entry_locked
+            else f"{cfg.namespace}: entry lease held (another process runs it)"
+        )
+        logger.warning("%s: %s — skipped (%s)", worker, reason, held.path)
+        result.skipped.append(reason)
+    except Exception as e:
+        logger.exception("%s: %s failed", worker, cfg.namespace)
+        result.errors.append(f"{cfg.namespace}: {type(e).__name__}: {e}")
+        pass_context.note_failure(e, cfg.namespace)
+        if not isinstance(e, EntryLockLost):  # the entry is another host's now
+            await tier_health.record(repo, cfg.org, cfg.namespace, tier, e)
+    if result.deltas_applied > applied or len(result.errors) > failed:
+        _note_run(tier, cfg, time.monotonic() - started)
+
+
+def _note_run(tier: str, cfg: RepoConfig, seconds: float) -> None:
+    _last_runs[(tier, cfg.org, cfg.namespace)] = (seconds, time.time())
+    _publish_sweep(tier)
+
+
+def _keep_runs(tier: str, entries: Sequence[RepoConfig]) -> None:
+    """Forget the tier's runs of entries no longer configured."""
+    kept = {(tier, c.org, c.namespace) for c in entries}
+    for key in [k for k in _last_runs if k[0] == tier and k not in kept]:
+        del _last_runs[key]
+    _publish_sweep(tier)
+
+
+def _publish_sweep(tier: str) -> None:
+    """loom.code.tier_sweep_seconds for `tier`: the last runs of the entries this process
+    runs, summed, all of them and the ones that ran in the last 7 days."""
+    now = time.time()
+    runs = [run for key, run in _last_runs.items() if key[0] == tier]
+    metrics_gauges.set_code_tier_sweep(
+        tier,
+        all_s=sum(seconds for seconds, _ in runs),
+        active_s=sum(seconds for seconds, at in runs if now - at <= _ACTIVE_S),
+    )
+
+
+async def _record_success(
+    repo: CodeRepo, cfg: RepoConfig, tier: str, *, ran: bool, skipped: bool
+) -> None:
+    """The entry's record after a run that raised nothing: a skipped entry keeps it as it
+    was, a run records its success, and one that found the entry not due gives it an ok
+    record when it holds none (`tier_health.owned`)."""
+    if skipped:
+        return
+    if ran:
+        await tier_health.record(repo, cfg.org, cfg.namespace, tier)
+    else:
+        await tier_health.owned(repo, cfg.org, cfg.namespace, tier)
+
+
+async def gc_tier_checkout(cfg: RepoConfig, producer: str) -> None:
+    """`gc_if_due` of the `producer` tier's checkout of `cfg`, when it is a standalone
+    repository (`_checkout_metadata_error`); a failure is logged, never raised."""
     import asyncio
 
     from server.code.app.index.mirrors import gc_if_due
@@ -189,7 +340,10 @@ UNSANDBOXED_TIER_SKIP = (
 SANDBOX_REQUIRED_SKIP = (
     "LOOM_CODE_SANDBOX_REQUIRED is set and the sandbox cannot run here: no clone, fetch or tier"
 )
-_unsandboxed_logged: set[tuple[str, str, str]] = set()
+# (worker, org, namespace) whose skip was logged.
+_unsandboxed_logged: TtlCache[tuple[str, str, str], bool] = TtlCache(
+    math.inf, name="code.unsandboxed_logged", maxsize=10_000
+)
 
 
 def unsandboxed_skip(
@@ -224,7 +378,7 @@ def unsandboxed_skip(
         reason = UNSANDBOXED_TIER_SKIP
     key = (worker, cfg.org, cfg.namespace)
     if key not in _unsandboxed_logged:
-        _unsandboxed_logged.add(key)
+        _unsandboxed_logged.put(key, True)
         logger.warning("%s: %s/%s skipped: %s", worker, cfg.org, cfg.namespace, reason)
     return reason
 
@@ -358,7 +512,7 @@ def _share_mirror_packs(checkout: Path, bare: Path) -> None:
     """Make the checkout's packs the mirror's files: hard-link each mirror pack it lacks,
     then drop the `.keep` of a shared pack the mirror's gc or a new clone removed. When
     the checkout may now hold objects twice (its own packs, a copy an older version
-    fetched, or a pack the mirror dropped), its gc mark goes, so `_gc_checkout`'s
+    fetched, or a pack the mirror dropped), its gc mark goes, so `gc_tier_checkout`'s
     `gc_if_due` runs after this pass and keeps only what the shared packs lack. The
     checkout stays a standalone repository, so an older version's jobs, which mount
     only the checkout, still read it. Where no pack can be linked (another filesystem,
@@ -447,11 +601,25 @@ def resolve_checkout(cfg: RepoConfig, producer: str) -> tuple[Path, Path, str | 
     return checkout, bare.resolve(), None
 
 
-def harness_failure(returncode: int | None, tail: str) -> RuntimeError:
-    """The error for a harness exit: `BaseUnknown` for `BASE_UNKNOWN_EXIT`."""
+# How much of a failed harness's output its error keeps.
+HARNESS_TAIL_CHARS = 2000
+
+
+def harness_failure(
+    returncode: int | None, output: str, printed: Unmasked, *, without_module_lines: bool = False
+) -> RuntimeError:
+    """The error for a harness exit: `BaseUnknown` for `BASE_UNKNOWN_EXIT`. Its message
+    ends with the end of `output` (masked); its kind is read from the output as printed
+    (`printed`). With `without_module_lines` the Go harness's module lines are left out
+    of both: for a run that failed outright, a module it skipped earlier is not the cause."""
+    if without_module_lines:
+        output = tier_health_rules.without_module_failures(output)
+    tail = output[-HARNESS_TAIL_CHARS:]
     if returncode == BASE_UNKNOWN_EXIT:
         return BaseUnknown(f"harness exit {returncode}: base commit unknown: {tail[-500:]}")
-    return tier_health.ToolOutputError(f"harness exit {returncode}: {tail}")
+    head = f"harness exit {returncode}: "
+    kind = printed.kind(head, chars=HARNESS_TAIL_CHARS, without_module_lines=without_module_lines)
+    return tier_health.ToolOutputError(f"{head}{tail}", kind=kind)
 
 
 async def restart_full(
@@ -537,18 +705,21 @@ async def open_tier_delta(
     target: str,
     path: Path,
     shape: Mapping[str, object],
+    *,
+    versions: tuple[int, ...] = DELTA_VERSIONS,
 ) -> DeltaFile:
-    """`open_delta` for the tier's run from `base` to `target` under `shape`. A refusal
-    the same run would meet again (over a cap, a link, not a regular file) holds the
-    tier (`refusal_held`) under the caps that open read, not the ones in effect once it
-    failed; a delta that changed while it was read holds nothing."""
+    """`open_delta` for the tier's run from `base` to `target` under `shape`, applying
+    the delta `versions` the tier reads. A refusal the same run would meet again (over a
+    cap, a link, not a regular file) holds the tier (`refusal_held`) under the caps that
+    open read, not the ones in effect once it failed; a delta that changed while it was
+    read holds nothing."""
     import asyncio
 
     from server.code.app.index.delta_file import delta_caps, open_delta
 
     caps = delta_caps()
     try:
-        return await asyncio.to_thread(open_delta, path, caps)
+        return await asyncio.to_thread(open_delta, path, caps, versions=versions)
     except FileRefused as e:
         if not e.changed:
             check_held()
@@ -588,12 +759,13 @@ def gone_documents(live: set[str], delta: DeltaFile, producer: str) -> list[str]
     """The live compiler-tier paths of `producer`'s languages the full-run delta does
     not mention, joined with the paths it already marks deleted — sorted, so the apply
     is deterministic. Another tier's documents in the same namespace are never gone:
-    a full TypeScript run must not retire the Python tier's rows."""
+    a full TypeScript run must not retire the Python tier's rows. Neither is a document
+    the converter skipped (`skipped_files`): the file is there, and its rows stay."""
     from server.code.domain.index.compiler_tiers import owns_path
 
     present = set(delta.paths)
     mine = {p for p in live if owns_path(producer, p)}
-    return sorted((mine - present) | set(delta.deleted_files))
+    return sorted(((mine - present) | set(delta.deleted_files)) - set(delta.skipped_files))
 
 
 def resolve_binary(configured: str) -> Path:
@@ -623,14 +795,107 @@ SCIP_HEAD_REF = "refs/loom/scip-head"
 def checkout_fetch_args(bare: Path | str, target: str) -> list[str]:
     """`git` arguments that fetch `target` from the local bare clone into a
     checkout: no submodule recursion, and the commit recorded on
-    `SCIP_HEAD_REF` so the next fetch sends only what is new."""
+    `SCIP_HEAD_REF` so the next fetch sends only what is new. A mirror of a remote
+    that serves truncated history is shallow, and without `--update-shallow` git
+    drops the ref and still exits 0."""
     return [
         "fetch",
         "--recurse-submodules=no",
+        "--update-shallow",
         *upload_pack_args(str(bare)),
         str(bare),
         f"+{target}:{SCIP_HEAD_REF}",
     ]
+
+
+def fetch_timeout_s() -> float:
+    """`code_git_fetch_timeout_s` as the supervisor read it when it admitted this pass
+    (the value the pass deadline is priced at), the live setting outside a supervised
+    pass. A checkout reads it once and gives it to every git step, so a runtime update
+    during the checkout cannot outlast the deadline."""
+    ctx = pass_context.current()
+    if ctx is not None and ctx.git_fetch_timeout_s is not None:
+        return ctx.git_fetch_timeout_s
+    return float(settings.code_git_fetch_timeout_s)
+
+
+class GitBudget(TypedDict, total=False):
+    """`git`'s time budget, forwarded by a helper that runs several git jobs."""
+
+    timeout_s: float
+    retries: int
+
+
+class GitStep(NamedTuple):
+    """One `git` call of a checkout move: its words after `git`, the bare clone a
+    fetch reads, and whether the step reaches the network."""
+
+    args: tuple[str, ...]
+    local_remote: Path | None = None
+    network: bool = False
+
+
+# The submodule half of a checkout move. `update` fetches from the URL a submodule
+# was first initialized with, so the URLs are synced from the checked-out
+# .gitmodules: the top level's first, then, once it is at its pins, the nested ones'
+# from their parents' new trees. A submodule three levels down that moved syncs a
+# pass later.
+SUBMODULE_STEPS: tuple[GitStep, ...] = (
+    GitStep(("submodule", "sync", "--quiet")),
+    GitStep(("submodule", "update", "--init", "--quiet"), network=True),
+    GitStep(("submodule", "sync", "--recursive", "--quiet")),
+    GitStep(("submodule", "update", "--init", "--recursive", "--quiet"), network=True),
+)
+
+# How many times `git` runs a timed-out step again, so one step is up to
+# `1 + CHECKOUT_MOVE_RETRIES` attempts.
+CHECKOUT_MOVE_RETRIES = 1  # not a setting: the retry count the pass deadline is priced at
+
+
+def checkout_lead_steps(bare: Path, target: str) -> tuple[GitStep, ...]:
+    """The move's steps ahead of the submodules: the fetch of `target` from the bare
+    clone and the forced checkout of it. The fetch never recurses: one submodule pin
+    rewritten away upstream fatals the whole fetch."""
+    return (
+        GitStep(tuple(checkout_fetch_args(bare, target)), local_remote=bare),
+        GitStep(("checkout", "--force", target)),
+    )
+
+
+def checkout_move_attempts() -> int:
+    """The most `git` runs one checkout move can make: the lead steps, then the
+    submodule steps (`update_submodules`), each run once more after a timeout. A tier
+    whose pass moves a checkout adds this many `code_git_fetch_timeout_s` budgets to
+    its deadline (`WorkerSpec.git_fetch_budgets`), read from here so the count cannot
+    fall behind the sequence. The empty arguments only size the list: the builders
+    take their paths and read no repository."""
+    return (len(checkout_lead_steps(Path(), "")) + len(SUBMODULE_STEPS)) * (
+        1 + CHECKOUT_MOVE_RETRIES
+    )
+
+
+async def run_checkout_steps(
+    checkout: Path, steps: Sequence[GitStep], cfg: RepoConfig, **budget: Unpack[GitBudget]
+) -> None:
+    """Run `steps` in order as `git` jobs of `checkout`: the fetch reads its bare
+    clone and no network, the submodule updates reach the network with the entry's
+    token and proxy identity."""
+    for step in steps:
+        kwargs: dict[str, Any] = {"local_remote": step.local_remote, **budget}
+        if step.network:
+            kwargs.update(
+                network=True,
+                token=cfg.github_token,
+                remote=cfg.git_remote,
+                proxy_identity=cfg.git_proxy_identity,
+            )
+        await git(checkout, *step.args, **kwargs)
+
+
+async def update_submodules(checkout: Path, cfg: RepoConfig, **budget: Unpack[GitBudget]) -> None:
+    """Check the submodules out at their pins, through `SUBMODULE_STEPS` (the steps a
+    checkout move's submodule half is budgeted for)."""
+    await run_checkout_steps(checkout, SUBMODULE_STEPS, cfg, **budget)
 
 
 async def git(
@@ -707,6 +972,40 @@ async def git(
         return
 
 
+def _passthrough_names() -> set[str]:
+    return {n.strip() for n in settings.code_tier_env_passthrough.split(",")} - {""}
+
+
+def passthrough_env(cfg: RepoConfig) -> dict[str, str]:
+    """The worker's own values of the variables `code_tier_env_passthrough` names, for
+    an operator's entry; unset ones left out. Any other entry gets none: a self-registered
+    repository is chosen by an org member, and its files would read them. A tier spreads
+    it first, so a variable the tier sets keeps the tier's value. A job that carries
+    them passes `forwarded_values` to `run_job`, which masks them in its output."""
+    if cfg.source != "config":
+        return {}
+    return {n: os.environ[n] for n in sorted(_passthrough_names()) if n in os.environ}
+
+
+def forwarded_values(env: Mapping[str, str]) -> tuple[str, ...]:
+    """The values in a job's `env` of the variables `code_tier_env_passthrough` names
+    that are the worker's own (`passthrough_env` forwarded them; a value the tier set
+    itself is not one) and not empty: what a job that carries `env` passes `run_job`
+    as `forwarded`, to be masked in its output. A value of any length is one: the
+    setting may name a short password. A named flag (`true`) costs the masking of its
+    characters, and one of one or two bytes (`1`) the job's whole output, which
+    `run_job` withholds."""
+    return tuple(
+        sorted(
+            {
+                env[name]
+                for name in _passthrough_names()
+                if env.get(name) and env[name] == os.environ.get(name)
+            }
+        )
+    )
+
+
 async def run_harness(
     harness: Path,
     checkout: Path,
@@ -718,24 +1017,36 @@ async def run_harness(
     writable: Sequence[Path] = (),
     readonly: Sequence[Path] = (),
     network: bool = False,
-) -> tuple[int, str]:
-    """A tier harness as a repository job: (exit code, output). It runs the
+) -> tuple[int, str, Unmasked]:
+    """A tier harness as a repository job: (exit code, output, output as printed). The
+    output is masked (`run_job`); the output as printed is for `harness_failure` and the
+    Go tier's module lines alone. It runs the
     repository's own build files, so only the checkout, `out_dir` and `writable`
     are writable; the checkout's .git stays read-only (a hook or config planted
     there would run outside the sandbox later), as do the harness scripts.
-    RuntimeError naming the timeout past `timeout_s`."""
+    RuntimeError naming the timeout past `timeout_s`. The converter skips a document
+    that fails, or stops on it with `code_scip_stop_on_failed_document`; the first
+    skipped documents' warning lines are logged here, and how many there were."""
     from server.core.paths import SCIP_HARNESS_DIR
 
+    stop = "1" if settings.code_scip_stop_on_failed_document else "0"
     try:
         done = await run_job(
             ["bash", str(harness), str(checkout), *args],
-            env=env,
+            env={**env, "SCIP_STOP_ON_FAILED_DOCUMENT": stop},
             timeout_s=timeout_s,
             writable=[checkout, out_dir, *writable],
             readonly=[checkout / ".git", SCIP_HARNESS_DIR, *readonly],
             network=network,
             merge_stderr=True,
+            forwarded=forwarded_values(env),
         )
     except TimeoutError:
         raise tier_health.ToolOutputError(f"harness timed out after {timeout_s}s") from None
-    return done.returncode, done.stdout.decode("utf-8", "replace")
+    out = done.stdout.decode("utf-8", "replace")
+    skipped = list(dict.fromkeys(ln for ln in out.splitlines() if ln.startswith(SKIPPED_WARNING)))
+    for line in skipped[:_SKIPPED_LOGGED]:
+        logger.warning("%s: %s", harness.name, line)
+    if len(skipped) > _SKIPPED_LOGGED:
+        logger.warning("%s: %d documents skipped in all", harness.name, len(skipped))
+    return done.returncode, out, done.printed()

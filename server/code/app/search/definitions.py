@@ -2,9 +2,16 @@
 unit of the ranking. They are the functions of the innermost stack frames of a pasted
 Python traceback, read by file and name, and the definitions of the names the rest of
 the query spells out as code, read from the symbol table: each name written with its
-owner, then the first other name. The lexical leg scores a chunk that defines a name
-like any chunk that calls it. A caller that searches with the opening of a longer
-text hands the leg the whole text (`report`)."""
+owner, then the first other name. Last come the functions that hold a literal the
+text marks as code and no identifier rule reads, the id of a message or the name of
+an option, read from chunk content: the tokenizer splits such a literal into its
+words, and a table that declares it outscores the function that emits or reads it.
+A name the text only calls in a fenced Python block names no method of a Python file.
+The lexical leg scores a chunk that defines a name like any chunk that calls it. A
+caller that searches with the opening of a longer text hands the leg the whole text
+(`report`); when that text pastes a block and the query is long, a name the report
+writes without an owner places no class, struct or record and no member function
+named after one (`_nouns`)."""
 
 from __future__ import annotations
 
@@ -22,10 +29,13 @@ from server.code.app.symbol.trace import (
     python_frames,
     text_outside_python_traces,
 )
-from server.code.domain.idents import spelled_names
+from server.code.domain.extract.name_scope import LANGUAGE_EXTENSIONS
+from server.code.domain.idents import marked_literals, spelled_names
 from server.code.domain.search_scope import SearchScope
 from server.code.domain.units import CodeUnit, unit_from_chunk
 from server.code.store.index import CodeRepo, is_noise_path
+from server.core.ch import statement_timeout
+from server.observability import degradations
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +57,30 @@ _MAX_FRAME_DEFINITIONS = 2  # not a setting: where the measured rate falls off
 # and the chunks one read returns for them.
 _MAX_FRAMES = 64  # not a setting: a bound on one query's reads
 _MAX_FRAME_CHUNKS = 400  # not a setting: the same bound, in chunks
+# The symbol kinds a long report names as nouns ("a `Dataset` with a variable of type
+# ..."): measured on Python classes; a struct, which is also what the C, C++ and Rust
+# parsers write for a union, is the class of a language that has structs, as a Java
+# record is a class of fields. The schema parsers write a struct symbol too, for a proto
+# message, a Thrift struct, union or exception, a GraphQL object or input type and a
+# FlatBuffers table or struct. The other kinds chunked as a skeleton, such as a
+# constant, a macro, an interface, a trait, an enum, a type alias, a module or a Prisma
+# model, are placed like any definition.
+_NOUN_KINDS = frozenset({"class", "struct", "record"})
+# Literals read from one query, and the chunks one read returns for each. A literal
+# with that many chunks is held by more definitions than say where, or by one function
+# that is a table of them.
+_MAX_LITERALS = 8  # not a setting: a bound on one query's reads
+_LITERAL_CHUNKS = 16  # not a setting: the same bound, in chunks
+# How long the leg waits for the literal read. No key selects its chunks: it reads
+# every chunk that holds a literal's n-grams, so a term the code is full of costs what
+# the namespace does. Such a term says nothing about where, and the frames and the
+# names, which the leg returns with it, wait no longer for it. On 3.8 million chunks
+# a literal one function holds read in under 50 ms, and eight terms held by 2,000
+# granules in about 200 ms.
+_LITERAL_SECONDS = 0.5  # not a setting: the bound of an additive read
+# Of a request's leg window, what the read may take: a leg still running at the end
+# of the window is dropped whole, the frames and the names with it.
+_LITERAL_WINDOW_SHARE = 0.5  # not a setting: the read ends well inside the window
 # How a Python chunk after the first of a long definition starts
 # (`server/code/domain/extract/chunker.py`; a unit test chunks one against this).
 _CONTINUED = "# … continued from "
@@ -56,6 +90,7 @@ def named_definitions(
     names: list[tuple[str, ...]],
     symbols: list[dict[str, Any]],
     *,
+    pasted_calls: frozenset[tuple[str, ...]] = frozenset(),
     path_prefix: str = "",
     asks_tests: bool,
 ) -> list[list[tuple[str, str]]]:
@@ -66,7 +101,10 @@ def named_definitions(
     `path_prefix`. A definition on a path the noise penalty demotes is no candidate
     unless the query `asks_tests`: the place after the first unit would undo the
     penalty. The read bound is the namespace's: a name with `_SYMBOLS_PER_NAME` live
-    keys there is dropped whatever the prefix."""
+    keys there is dropped whatever the prefix. One of `pasted_calls`, the names the
+    text only calls from pasted Python, then keeps the definitions such a call reaches
+    (`_reached_by_bare_call`): the others are counted first, so a name that says
+    nothing about where does not start to."""
     by_name: dict[str, list[dict[str, Any]]] = {}
     for row in symbols:
         by_name.setdefault(str(row["name"]), []).append(row)
@@ -82,7 +120,11 @@ def named_definitions(
             if d[0].startswith(path_prefix) and (asks_tests or not _noise_path(d[0]))
         )
         found = [d for d in found if not is_noise_path(d[0])] or found
-        if found and len(found) <= _MAX_DEFINITIONS_PER_NAME:
+        if len(found) > _MAX_DEFINITIONS_PER_NAME:
+            continue
+        if name in pasted_calls:
+            found = [d for d in found if _reached_by_bare_call(*d)]
+        if found:
             wanted.append(found)
     return wanted
 
@@ -100,6 +142,82 @@ def _matching(name: tuple[str, ...], rows: list[dict[str, Any]]) -> list[dict[st
         for row in rows
         if tuple(re.split(r"::|\.", str(row["qualified_name"]))[-len(name) :]) == name
     ]
+
+
+def _reached_by_bare_call(path: str, qualified_name: str) -> bool:
+    """Whether a call written without a receiver in pasted Python can be a call of
+    the definition `qualified_name` in `path`. A definition of a file read as Python,
+    a stub and a notebook among them, is one when it is a function or a class of its
+    module (`pkg.signing::dumps`): a method is called on its object, and a function
+    nested in another only inside it. `len(rows)` in a reproducer is the builtin, not
+    the `len` method of a class of the repository. A definition in any other language
+    stays: this reads how Python calls and how its qualified names are scoped."""
+    python = path.lower().endswith(LANGUAGE_EXTENSIONS["python"])
+    return not python or qualified_name.count("::") == 1
+
+
+def _nouns(symbols: list[dict[str, Any]]) -> set[tuple[str, str]]:
+    """The `(path, qualified name)` definitions among `symbols` that a bare name of a
+    long report does not place: a class, a struct or a record (`_NOUN_KINDS`), and the
+    member function named after it, which the same word reaches. That is the constructor
+    in C++ and Java, and in every other language a method named after its type, a Go
+    `func (l *Quota) Quota()` among them: no language is read. The kind is the symbol's:
+    a chunk's `class_skeleton` is also that of a constant or a macro. A function that
+    shares its file and its qualified name with a struct, as C allows (`struct stat`,
+    `stat()`), has the struct's key and is dropped with it."""
+    types: dict[str, list[str]] = {}  # by its name, the qualified names of each type
+    for row in symbols:
+        if row["kind"] in _NOUN_KINDS:
+            types.setdefault(str(row["name"]), []).append(_untemplated(str(row["qualified_name"])))
+    return {
+        (str(row["path"]), str(row["qualified_name"]))
+        for row in symbols
+        if row["kind"] in _NOUN_KINDS
+        or (
+            row["kind"] == "function"
+            and _named_after_owner(_untemplated(str(row["qualified_name"])), types)
+        )
+    }
+
+
+def _named_after_owner(function: str, types: dict[str, list[str]]) -> bool:
+    """Whether the qualified name `function` is a member named after its type: a type of
+    `types`, `::` or `.`, and that type's name. A member defined outside its type writes
+    the type whole or without its leading namespaces, which a C++ file that opens them
+    with `using namespace` leaves out (`Quota::Quota` of `DB::Quota`). Any other
+    function whose owner is the type's name alone is spelled the same way, a Python
+    function named after its top-level module (`Quota` of `Quota.py`) among them: each
+    is dropped where a type of the name is indexed under no owner or behind `::` (a
+    class nested in a Java class is joined with a dot and drops none). The owner is
+    compared with the end of each type's name, so a name of many parts is read once and
+    not once for each part."""
+    for name, qualified in types.items():
+        for sep in ("::", "."):
+            if not function.endswith(sep + name):
+                continue
+            owner = function[: -len(sep + name)]
+            if any(owner == q or q.endswith("::" + owner) for q in qualified):
+                return True
+    return False
+
+
+def _untemplated(qualified_name: str) -> str:
+    """`qualified_name` without its template argument lists, nested ones included:
+    `Quota<std::vector<T>>::Quota` is the constructor of `Quota`. The C++ parser keeps
+    the list in the owner of a member defined outside its class (`Quota<T>::Quota`),
+    and in the qualified name of a class nested in a specialisation
+    (`Outer<int>::Inner`). One pass over the name, whatever the nesting: a `>` takes
+    the text back to the `<` it closes, and a `<` or `>` with no partner stays."""
+    kept: list[str] = []
+    opened: list[int] = []  # where each `<` not yet closed stands in `kept`
+    for char in qualified_name:
+        if char == ">" and opened:
+            del kept[opened.pop() :]
+            continue
+        if char == "<":
+            opened.append(len(kept))
+        kept.append(char)
+    return "".join(kept)
 
 
 def _chunked_function(function: str) -> tuple[str, ...]:
@@ -236,8 +354,10 @@ async def _name_leg(
     ns: str,
     model: str,
     names: list[tuple[str, ...]],
+    pasted_calls: frozenset[tuple[str, ...]],
     *,
     asks_tests: bool,
+    long_report: bool,
     path_prefix: str,
     scope: SearchScope | None,
 ) -> list[dict[str, Any]]:
@@ -245,8 +365,13 @@ async def _name_leg(
     (`Query.clone`), which says which definition is meant, then the first other name
     that has one (a field or a constant has a symbol row and no chunk of its own). One
     bare name, because the order of mention ranks nothing among them and each
-    definition takes a place from the legs' answers. Two keyed reads; `scope` filters
-    the chunks after the names are counted."""
+    definition takes a place from the legs' answers. In a `long_report` a class, a
+    struct or a record, and the member function named after it, are no definitions of a
+    bare name (`_nouns`): the text names the type as a noun ("a `Dataset` with a
+    variable of type ..."), and its skeleton does not say where the fault is. The name's
+    other definitions were counted with them and stay. A name of `pasted_calls` is read
+    as `named_definitions` reads one. Two keyed reads; `scope` filters the chunks after
+    the names are counted."""
     if not names:
         return []
     symbols = await repo.symbols_named(
@@ -258,10 +383,19 @@ async def _name_leg(
     )
 
     def wanted(spelled: list[tuple[str, ...]]) -> list[list[tuple[str, str]]]:
-        return named_definitions(spelled, symbols, path_prefix=path_prefix, asks_tests=asks_tests)
+        return named_definitions(
+            spelled,
+            symbols,
+            pasted_calls=pasted_calls,
+            path_prefix=path_prefix,
+            asks_tests=asks_tests,
+        )
 
     owned = wanted([name for name in names if len(name) > 1])
     bare = wanted([name for name in names if len(name) == 1])
+    if long_report:
+        nouns = _nouns(symbols)
+        bare = [[d for d in name if d not in nouns] for name in bare]
     found = await repo.definition_chunks(
         org, ns, model, [d for name in owned + bare for d in name], scope=scope
     )
@@ -276,12 +410,93 @@ async def _name_leg(
     return list({str(row["chunk_id"]): row for row in rows}.values())
 
 
-async def _or_nothing(lookup: str, read: Awaitable[list[dict[str, Any]]]) -> list[dict[str, Any]]:
-    """The rows of one of the leg's two lookups, none when it fails: each adds to an
-    answer and neither gates the other."""
+def literal_definitions(literals: list[str], rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """One chunk of each function that holds one of `literals`, from the rows of the
+    literal read, in the order the query mentions the literals: the first chunk of the
+    function that holds it. A literal held by more than `_MAX_DEFINITIONS_PER_NAME`
+    functions is dropped, as a name defined in as many places is, and so is one whose
+    read stopped at its bound."""
+    held: dict[str, list[dict[str, Any]]] = {}
+    for row in sorted(rows, key=lambda r: (str(r["path"]), str(r["scope"]), int(r["start_line"]))):
+        held.setdefault(str(row["literal"]), []).append(row)
+    found: dict[str, dict[str, Any]] = {}
+    for literal in literals:
+        chunks = held.get(literal, [])
+        first: dict[tuple[str, str], dict[str, Any]] = {}
+        for row in chunks:
+            first.setdefault((str(row["path"]), str(row["scope"])), row)
+        if len(chunks) < _LITERAL_CHUNKS and len(first) <= _MAX_DEFINITIONS_PER_NAME:
+            for row in first.values():
+                found.setdefault(str(row["chunk_id"]), row)
+    return list(found.values())
+
+
+async def _literal_leg(
+    repo: CodeRepo,
+    org: str,
+    ns: str,
+    model: str,
+    literals: list[str],
+    *,
+    seconds: float,
+    work: dict[str, int],
+    path_prefix: str,
+    scope: SearchScope | None,
+) -> list[dict[str, Any]]:
+    """The chunks of the functions that hold one of `literals` as a whole token
+    (`literal_definitions`), under `path_prefix`. A function, because a class body or a
+    module-level table that holds the literal declares it. Outside test and vendored
+    paths whatever the query asks for: a test that asserts on a message id is not where
+    it is emitted. One read through the n-gram index that no key bounds, so the leg
+    waits `seconds` for it and ClickHouse stops it after as long: the literals of a
+    read that runs longer name nothing. That is an answer, not a fault of the store, so it
+    is not noted; a slow store can cut a rare literal's read too, so the run counts it
+    (`literal_read_cut`) and no cache keeps what it built (`degradations.unkeepable`)."""
+    if not literals:
+        return []
+    try:
+        # Entered before the statement: the wait for a client slot counts, and the
+        # client's own wait of the same length, which reports a fault, ends later.
+        async with asyncio.timeout(seconds) as bound:
+            with statement_timeout(seconds):
+                rows = await repo.literal_function_chunks(
+                    org,
+                    ns,
+                    model,
+                    literals,
+                    per_literal=_LITERAL_CHUNKS,
+                    path_prefix=path_prefix,
+                    scope=scope,
+                )
+    except TimeoutError:
+        if not bound.expired():
+            raise
+        logger.info("code.search literal lookup stopped at its bound of %g s", seconds)
+        work["literal_read_cut"] = 1
+        degradations.unkeepable()
+        return []
+    return literal_definitions(literals, rows)
+
+
+def _literal_seconds(leg_ms: int | None) -> float:
+    """How long the literal read may take: `_LITERAL_SECONDS`, and under a request
+    budget no more than `_LITERAL_WINDOW_SHARE` of the leg window of `leg_ms`."""
+    if not leg_ms:
+        return _LITERAL_SECONDS
+    return min(_LITERAL_SECONDS, leg_ms * _LITERAL_WINDOW_SHARE / 1000.0)
+
+
+async def _or_nothing(
+    lookup: str, read: Awaitable[list[dict[str, Any]]], work: dict[str, int]
+) -> list[dict[str, Any]]:
+    """The rows of one of the leg's lookups, none when it fails: each adds to an
+    answer and none gates another. A failure counts `definition_leg_failed`, which
+    makes the answer partial, as a failed content leg does."""
     try:
         return await read
     except Exception as e:  # noqa: BLE001 — the definitions add to an answer, never gate it
+        work["definition_leg_failed"] = 1
+        degradations.partial("code_index", "definition_leg_dropped", e)
         logger.warning("code.search definition leg failed (%s lookup): %s", lookup, e)
         return []
 
@@ -294,29 +509,37 @@ async def _definition_leg(
     *,
     query: str,
     report: str = "",
+    long_report: bool,
     run: bool,
     work: dict[str, int],
     path_prefix: str,
     scope: SearchScope | None,
+    leg_ms: int | None = None,
 ) -> list[dict[str, Any]]:
     """The definition leg: the chunks of the definitions a text names, at most
     `_MAX_PLACES`. The text is `report` when the request sends one, else `query`. The
     frames of a pasted traceback come first, then the names spelled out as code
-    (`_name_leg`); a name is read outside the traceback, whose first code-shaped name
+    (`_name_leg`), then the functions that hold a literal it marks as code
+    (`_literal_leg`); each is read outside the traceback, whose first code-shaped name
     is its outermost frame. That holds whether or not a frame resolved: a traceback
-    whose frames name nothing in the index adds no name of its own. Whether tests are
-    asked for is read from `query`, as the ranking reads it: a place must not undo the
-    noise penalty. Keyed reads, no embedding; `scope` is the constraint's predicate,
-    None when unconstrained."""
+    whose frames name nothing in the index adds no name of its own. `long_report` says
+    the request's `report` pastes a block (`query_trim.pastes_block`) and its query is
+    long enough to be an issue body (`priors._is_long`). A bare name then places no
+    class, struct or record and no member function named after one (`_nouns`). Whether
+    tests are asked for is read from `query`, as the ranking reads it: a place must not
+    undo the noise penalty. Keyed reads and the literal read under its own bound, which
+    a leg window of `leg_ms` shortens (`_literal_seconds`), no embedding; `scope` is the
+    constraint's predicate, None when unconstrained."""
     if not run:
         return []
     traces, prose = _traces(report or query)
-    names = spelled_names(prose, _MAX_NAMES)
-    if not names and not traces:
+    names, pasted_calls = spelled_names(prose, _MAX_NAMES)
+    literals = marked_literals(prose, _MAX_LITERALS)
+    if not names and not traces and not literals:
         return []
     asks_tests = asks_for_tests(query)
     with code_span("search.definition_leg") as sp:
-        frames, named = await asyncio.gather(
+        frames, named, held = await asyncio.gather(
             _or_nothing(
                 "frame",
                 _frame_leg(
@@ -329,6 +552,7 @@ async def _definition_leg(
                     path_prefix=path_prefix,
                     scope=scope,
                 ),
+                work,
             ),
             _or_nothing(
                 "name",
@@ -338,19 +562,43 @@ async def _definition_leg(
                     ns,
                     model,
                     names,
+                    pasted_calls,
                     asks_tests=asks_tests,
+                    long_report=long_report,
                     path_prefix=path_prefix,
                     scope=scope,
                 ),
+                work,
+            ),
+            _or_nothing(
+                "literal",
+                _literal_leg(
+                    repo,
+                    org,
+                    ns,
+                    model,
+                    literals,
+                    seconds=_literal_seconds(leg_ms),
+                    work=work,
+                    path_prefix=path_prefix,
+                    scope=scope,
+                ),
+                work,
             ),
         )
-        seen = {str(row["chunk_id"]) for row in frames}
-        rows = (frames + [row for row in named if str(row["chunk_id"]) not in seen])[:_MAX_PLACES]
+        rows: list[dict[str, Any]] = []
+        for key, found in (
+            ("frame_definitions", frames),
+            ("named_definitions", named),
+            ("literal_definitions", held),
+        ):
+            seen = {str(row["chunk_id"]) for row in rows}
+            fresh = [row for row in found if str(row["chunk_id"]) not in seen]
+            fresh = fresh[: _MAX_PLACES - len(rows)]
+            if fresh:
+                work[key] = len(fresh)
+            rows += fresh
         span_attrs(sp, results=len(rows))
-    if frames:
-        work["frame_definitions"] = len(frames)
-    if len(rows) > len(frames):
-        work["named_definitions"] = len(rows) - len(frames)
     return rows
 
 
